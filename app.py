@@ -1838,6 +1838,9 @@ tr.avatar-other td:first-child{border-left:3px solid #c084fc}
 .ai-chat-backdrop,.ai-chat-panel,.create-sheet,.create-sheet-backdrop,.cremation-modal-overlay,.more-menu,.more-backdrop,.order-modal,.payment-popover,.payment-dialog,.route-quick-backdrop,.route-sheet,.route-sheet-backdrop,.shift-cell-editor-backdrop,.wa-modal-overlay,.permission-prompt,[role="dialog"],[aria-modal="true"]{overscroll-behavior:contain}
 .field[data-manual-income-method][hidden]{display:none!important}
 .partner-alert{display:flex;align-items:center;gap:14px;margin:0 0 18px;padding:14px 16px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#0f766e,#14b8a6);border:2px solid #5eead4;box-shadow:0 10px 28px rgba(20,184,166,.35)}
+.practice-trashed-alert{display:flex;align-items:center;gap:14px;margin:0 0 18px;padding:14px 16px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#991b1b,#dc2626);border:2px solid #fca5a5;box-shadow:0 10px 28px rgba(220,38,38,.35);flex-wrap:wrap}
+.practice-trashed-alert .pa-ico{font-size:30px;line-height:1}.practice-trashed-alert .pa-body{flex:1;min-width:200px}.practice-trashed-alert .pa-body b{display:block;font-size:16px}.practice-trashed-alert .pa-body span{display:block;font-size:13px}
+.practice-trashed-alert .pa-btn{padding:10px 16px;border-radius:12px;border:0;background:#fff;color:#991b1b;font-weight:900;cursor:pointer}
 .partner-alert .pa-ico{font-size:30px;line-height:1}.partner-alert .pa-body{flex:1;min-width:0}
 .partner-alert .pa-body b{display:block;font-size:16px;letter-spacing:.01em}
 .partner-alert .pa-body span{display:block;font-size:13.5px;opacity:.92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -13931,6 +13934,7 @@ class App(BaseHTTPRequestHandler):
                         if str(old[key] if key in old.keys() and old[key] is not None else "")!=str(value if value is not None else ""):calendar_add_history(c,event_id,user["id"],f"Modifica {key}",old[key] if key in old.keys() else "",value,stamp)
                     if old["linked_practice_id"]:
                         self.sync_event_tags_to_practice(c,old["linked_practice_id"],event_operational_tags(old["operational_tags"]),event_operational_tags(data["operational_tags"]),user["id"],stamp)
+                    self.sync_pickup_date_when_collected(c,event_id,old["event_status"],user["id"],stamp)
                     old_animals=[dict(row) for row in c.execute("SELECT name,species,weight,cremation_type,notes FROM calendar_event_animals WHERE event_id=? ORDER BY id",(event_id,))]
                     old_estimates=[dict(row) for row in c.execute("SELECT description,amount,preset,urn_catalog_id FROM calendar_event_estimate_items WHERE event_id=? ORDER BY sort_order,id",(event_id,))]
                     calendar_sync_children(c,event_id,animals,estimates,stamp)
@@ -14335,6 +14339,31 @@ class App(BaseHTTPRequestHandler):
     # evento" (richiesta esplicita dell'utente, 20/11/2026).
     CALENDAR_QUICK_EDIT_ACTIONS=("stato","zona","operatore","note","data-ora","tipo","luogo","cliente","animali","preventivo-voci","preventivo")
 
+    def event_collected_date(self,event):
+        """Data recupero proposta per una pratica creata da un Ritiro: se il
+        ritiro e' gia' stato segnato "Ritirato", il giorno in cui e' stato
+        segnato (dallo storico dell'evento); altrimenti la data dell'evento."""
+        start=(event["start_at"] or "")[:10]
+        if event["event_status"]!="Ritirato":return start
+        with db() as c:
+            row=c.execute("""SELECT created_at FROM calendar_event_history WHERE event_id=? AND new_value='Ritirato'
+                             AND action IN ('Cambio stato','Modifica event_status') ORDER BY id DESC LIMIT 1""",(event["id"],)).fetchone()
+        return (row["created_at"] or "")[:10] if row and row["created_at"] else start
+
+    def sync_pickup_date_when_collected(self,c,event_id,old_status,user_id,stamp):
+        """Ritiro segnato "Ritirato": la Data recupero della pratica collegata
+        diventa il giorno in cui e' stato segnato (richiesta esplicita
+        dell'utente, 01/12/2026, caso SM-000243: evento del 30/11, ritiro
+        fatto l'01/12, pratica rimasta al 30/11). Nota nello storico."""
+        ev=c.execute("SELECT event_type,event_status,linked_practice_id FROM calendar_events WHERE id=?",(event_id,)).fetchone()
+        if not ev or ev["event_type"] not in ("Ritiro","Ritiro in sede") or ev["event_status"]!="Ritirato" or old_status=="Ritirato" or not ev["linked_practice_id"]:return
+        practice=c.execute("SELECT id,pickup_date FROM practices WHERE id=? AND (deleted_at IS NULL OR deleted_at='')",(ev["linked_practice_id"],)).fetchone()
+        today=rome_now().date().isoformat()
+        if not practice or (practice["pickup_date"] or "")[:10]==today:return
+        c.execute("UPDATE practices SET pickup_date=?,updated_at=? WHERE id=?",(today,stamp,practice["id"]))
+        c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,note,user_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                  (practice["id"],"Modifica Data recupero",practice["pickup_date"] or "",today,"Ritiro segnato come Ritirato in calendario",user_id,stamp))
+
     def calendar_event_action(self,user,event_id,action):
         form=self.form();stamp=now()
         with db() as c:
@@ -14346,6 +14375,7 @@ class App(BaseHTTPRequestHandler):
                 status=form.get("status","")
                 if status not in allowed:return self.calendar_event_detail(user,event_id,error="Stato non valido.")
                 c.execute("UPDATE calendar_events SET event_status=?,updated_at=?,updated_by=? WHERE id=?",(status,stamp,user["id"],event_id));calendar_add_history(c,event_id,user["id"],"Cambio stato",event["event_status"],status,stamp)
+                self.sync_pickup_date_when_collected(c,event_id,event["event_status"],user["id"],stamp)
             elif action=="zona":
                 zone=form.get("zone","").strip()[:120]
                 c.execute("UPDATE calendar_events SET zone=?,updated_at=?,updated_by=? WHERE id=?",(zone,stamp,user["id"],event_id));calendar_add_history(c,event_id,user["id"],"Modifica zona",event["zone"] or "",zone,stamp)
@@ -19497,7 +19527,7 @@ class App(BaseHTTPRequestHandler):
                 if event["client_id"]:
                     with db() as c:
                         client=c.execute("SELECT * FROM clients WHERE id=?",(event["client_id"],)).fetchone()
-                prefill={"client_id":event["client_id"] or "","owner_first_name":(client["first_name"] if client else event["client_first_name"]) or "","owner_last_name":(client["last_name"] if client else event["client_last_name"]) or "","owner_company":(client["company_name"] if client else "") or "","owner_phone":(client["phone"] if client else event["client_phone"]) or "","owner_phone_2":(client["phone_2"] if client else "") or "","owner_email":(client["email"] if client else "") or "","owner_tax_code":(client["tax_code"] if client else "") or "","owner_vat":(client["vat_number"] if client else "") or "","owner_street":(client["street"] or client["address"] if client else "") or "","owner_city":(client["city"] if client else "") or "","owner_province":(client["province"] if client else "") or "","owner_zip":(client["zip"] if client else "") or "","owner_notes":(client["notes"] if client else "") or "","pickup_address":event["address"] or "","pickup_date":event["start_at"][:10],"destination_branch":event["destination_site"] or "Livorno","request_origin":"Veterinario" if event["veterinarian_id"] else "Privato","veterinarian_id":event["veterinarian_id"] or "","clinic_name":event["veterinarian_name"] or "","notes":event["notes"] or "","animal_name":(animal["name"] if animal else event["animal_name"]) or "","species":animal["species"] if animal else "","estimated_weight":animal["weight"] if animal else "","service_type":f'Cremazione {animal["cremation_type"].lower()}' if animal and animal["cremation_type"] else ""}
+                prefill={"client_id":event["client_id"] or "","owner_first_name":(client["first_name"] if client else event["client_first_name"]) or "","owner_last_name":(client["last_name"] if client else event["client_last_name"]) or "","owner_company":(client["company_name"] if client else "") or "","owner_phone":(client["phone"] if client else event["client_phone"]) or "","owner_phone_2":(client["phone_2"] if client else "") or "","owner_email":(client["email"] if client else "") or "","owner_tax_code":(client["tax_code"] if client else "") or "","owner_vat":(client["vat_number"] if client else "") or "","owner_street":(client["street"] or client["address"] if client else "") or "","owner_city":(client["city"] if client else "") or "","owner_province":(client["province"] if client else "") or "","owner_zip":(client["zip"] if client else "") or "","owner_notes":(client["notes"] if client else "") or "","pickup_address":event["address"] or "","pickup_date":self.event_collected_date(event),"destination_branch":event["destination_site"] or "Livorno","request_origin":"Veterinario" if event["veterinarian_id"] else "Privato","veterinarian_id":event["veterinarian_id"] or "","clinic_name":event["veterinarian_name"] or "","notes":event["notes"] or "","animal_name":(animal["name"] if animal else event["animal_name"]) or "","species":animal["species"] if animal else "","estimated_weight":animal["weight"] if animal else "","service_type":f'Cremazione {animal["cremation_type"].lower()}' if animal and animal["cremation_type"] else ""}
                 # Richiesta esplicita dell'utente: si puo' creare la pratica
                 # anche prima che il ritiro sia stato effettuato (il cliente
                 # a volte lascia i dati in sede in anticipo) - in quel caso
@@ -21302,6 +21332,15 @@ class App(BaseHTTPRequestHandler):
         body=body.replace(f'<div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div>',"")
         if error:
             body=body.replace('<main class="wrap">','<main class="wrap"><div class="flash warning">'+esc(error)+'</div>',1)
+        if p["deleted_at"]:
+            # Pratica nel Cestino aperta da un link (es. evento del calendario):
+            # prima sembrava una pratica normale (richiesta esplicita
+            # dell'utente, 01/12/2026, caso SM-000245).
+            with db() as c:
+                who=c.execute("SELECT display_name FROM users WHERE id=?",(p["deleted_by"],)).fetchone() if p["deleted_by"] else None
+            by=f' da {esc(who["display_name"])}' if who else ''
+            banner=f'''<div class="practice-trashed-alert" role="alert"><div class="pa-ico">🗑️</div><div class="pa-body"><b>QUESTA PRATICA È NEL CESTINO</b><span>Eliminata{by} il {esc(date_it(str(p["deleted_at"])[:10]))} alle {esc(str(p["deleted_at"])[11:16])}. Non compare in Dashboard, Archivio e liste finché non viene ripristinata.</span></div><form method="post" action="/pratiche/{pid}/ripristina" onsubmit="return confirm('Ripristinare questa pratica?')"><button class="pa-btn" type="submit">Ripristina</button></form></div>'''
+            body=body.replace('<main class="wrap">','<main class="wrap">'+banner,1)
         self.send_html(layout(p["practice_number"],body,user))
 
     def macro_payment_prefill(self,c,pid,practice):
@@ -22549,6 +22588,16 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cerca nei backup</h1><div class="sub">Ritrova una pratica eliminata definitivamente o mai vista nel gestionale.</div></div><a class="btn ghost" href="/cestino">Torna al Cestino</a></div>{error_html}{form_html}{content}</main>'''
         self.send_html(layout("Cerca nei backup",body,user))
 
+    def next_free_sequence_number(self,c,prefix):
+        """Primo numero mai usato della serie (pratiche attive, nel Cestino e
+        numeri originali delle cestinate), per non scontrarsi con nessuna."""
+        highest=0
+        for row in c.execute("SELECT practice_number,original_practice_number FROM practices"):
+            for value in (row["practice_number"],row["original_practice_number"]):
+                parts=sequence_code_parts(value)
+                if parts and parts[0]==prefix:highest=max(highest,parts[1])
+        return format_sequence_code(prefix,highest+1)
+
     def sync_sequence_counter(self,c,prefix):
         key="next_cr_number" if prefix=="CR" else "next_sm_number"
         values=[sequence_code_parts(row["practice_number"]) for row in c.execute("SELECT practice_number FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND practice_number LIKE ?",(f"{prefix}-%",))]
@@ -22613,15 +22662,31 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
                 if not p:
                     return self.error_page("Pratica non trovata", "La pratica non esiste o e stata eliminata definitivamente.", "/cestino")
                 original=p["original_practice_number"] or p["practice_number"]
+                restored_note="Pratica ripristinata dal Cestino"
                 if sequence_code_parts(original):
-                    self.shift_sequence_for_restore(c,original,user["id"],stamp)
-                    c.execute("UPDATE practices SET practice_number=?,original_practice_number=NULL,deleted_at=NULL,deleted_by=NULL,updated_at=? WHERE id=?",(original,stamp,pid))
+                    # Se il numero originale non si puo' ridare (es. pratica
+                    # eliminata come doppione e numero gia' passato a
+                    # un'altra pratica), la pratica torna con il primo
+                    # numero libero invece di fermarsi con un errore
+                    # (richiesta esplicita dell'utente, 01/12/2026).
+                    c.execute("SAVEPOINT restore_number")
+                    try:
+                        self.shift_sequence_for_restore(c,original,user["id"],stamp)
+                        c.execute("UPDATE practices SET practice_number=?,original_practice_number=NULL,deleted_at=NULL,deleted_by=NULL,updated_at=? WHERE id=?",(original,stamp,pid))
+                        c.execute("RELEASE SAVEPOINT restore_number")
+                    except sqlite3.IntegrityError:
+                        c.execute("ROLLBACK TO SAVEPOINT restore_number");c.execute("RELEASE SAVEPOINT restore_number")
+                        new_number=self.next_free_sequence_number(c,sequence_code_parts(original)[0])
+                        c.execute("UPDATE practices SET practice_number=?,original_practice_number=NULL,deleted_at=NULL,deleted_by=NULL,updated_at=? WHERE id=?",(new_number,stamp,pid))
+                        c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,note,user_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                                  (pid,"Nuovo numero al ripristino",original,new_number,f"Il numero {original} era già usato da un'altra pratica",user["id"],stamp))
+                        restored_note=f"Pratica ripristinata dal Cestino con il nuovo numero {new_number} ({original} era già usato)"
                     self.sync_sequence_counter(c,sequence_code_parts(original)[0])
                 else:
                     c.execute("UPDATE practices SET deleted_at=NULL,deleted_by=NULL,updated_at=? WHERE id=?",(stamp,pid))
                 for row in c.execute("SELECT urn_catalog_id FROM practice_items WHERE practice_id=? AND category='urna' AND urn_catalog_id IS NOT NULL",(pid,)).fetchall():
                     self.adjust_urn_stock(c,row["urn_catalog_id"],-1,"Utilizzata per pratica ripristinata",pid,user["id"],"Pratica ripristinata dal Cestino")
-                c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,note,user_id,created_at) VALUES(?,?,?,?,?,?,?)",(pid,"Ripristino","Cestinata","Attiva","Pratica ripristinata dal Cestino",user["id"],stamp))
+                c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,note,user_id,created_at) VALUES(?,?,?,?,?,?,?)",(pid,"Ripristino","Cestinata","Attiva",restored_note,user["id"],stamp))
             self.redirect(f"/pratiche/{pid}")
         except Exception as exc:
             print("[RESTORE_PRACTICE] errore ripristino", flush=True)
