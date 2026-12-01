@@ -1800,6 +1800,101 @@ console.log(JSON.stringify(out));
         self.assertEqual(statuses, {active: "annullato"})
         self.assertEqual(sent, 0)
 
+    def practice_row(self, number, **extra):
+        stamp = app.now()
+        cols = {"practice_number": number, "request_origin": "Veterinario", "destination_branch": "Livorno", "status": "Ritirato",
+                "service_type": "Cremazione collettiva", "species": "Gatto", "created_at": stamp, "updated_at": stamp, "created_by": self.admin["id"]}
+        cols.update(extra)
+        with app.db() as conn:
+            return conn.execute(f"INSERT INTO practices({','.join(cols)}) VALUES({','.join('?' for _ in cols)})", tuple(cols.values())).lastrowid
+
+    def test_trashed_practice_opened_from_a_link_says_it_is_in_the_cestino(self):
+        # Caso reale (01/12/2026): SM-000245 aperta dall'evento del calendario
+        # sembrava normale ma era nel Cestino.
+        pid = self.practice_row("SM-000001")
+        pages = []
+        self.handler.send_html = lambda html, *a, **k: pages.append(html)
+        self.handler.path = f"/pratiche/{pid}"
+        self.handler.practice(self.admin, pid)
+        self.assertNotIn("QUESTA PRATICA È NEL CESTINO", pages[-1])
+        self.handler.delete_practice(self.admin, pid)
+        self.handler.practice(self.admin, pid)
+        self.assertIn("QUESTA PRATICA È NEL CESTINO", pages[-1])
+        self.assertIn(f'action="/pratiche/{pid}/ripristina"', pages[-1])
+        self.assertIn("Eliminata da", pages[-1])
+
+    def test_restore_takes_the_first_free_number_when_the_original_cannot_be_given_back(self):
+        # Doppione eliminato, numero nel frattempo non piu' restituibile: il
+        # ripristino non si ferma piu' con "UNIQUE constraint failed".
+        first = self.practice_row("SM-000001")
+        dup = self.practice_row("SM-000002")
+        self.practice_row("SM-000003", deleted_at=app.now())  # vecchia pratica nel Cestino con il numero vero
+        self.handler.delete_practice(self.admin, dup)
+        self.practice_row("SM-000002")  # il numero passa a una nuova pratica
+        self.handler.restore_practice(self.admin, dup)
+        self.assertEqual(self.redirected, f"/pratiche/{dup}")
+        with app.db() as conn:
+            row = conn.execute("SELECT practice_number,deleted_at FROM practices WHERE id=?", (dup,)).fetchone()
+            note = conn.execute("SELECT note FROM practice_history WHERE practice_id=? AND event_type='Ripristino'", (dup,)).fetchone()["note"]
+            numbers = [r[0] for r in conn.execute("SELECT practice_number FROM practices WHERE deleted_at IS NULL OR deleted_at=''")]
+        self.assertEqual((row["practice_number"], row["deleted_at"]), ("SM-000004", None))
+        self.assertIn("nuovo numero SM-000004", note)
+        self.assertEqual(len(numbers), len(set(numbers)))
+        self.assertIn("SM-000001", numbers)
+        # restore normale: il numero torna quello originale come prima
+        other = self.practice_row("CR-000001", service_type="Cremazione singola")
+        self.handler.delete_practice(self.admin, other)
+        self.handler.restore_practice(self.admin, other)
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT practice_number FROM practices WHERE id=?", (other,)).fetchone()[0], "CR-000001")
+
+    def test_pickup_marked_ritirato_sets_the_practice_pickup_date_to_that_day(self):
+        # Caso reale SM-000243: evento del 30/11, ritiro fatto l'01/12,
+        # pratica rimasta al 30/11 e quindi fuori dalle pratiche di oggi.
+        today = app.rome_now().date()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        event_id = self.save(self.event_form("Ritiro", start_date=yesterday, end_date=yesterday, event_status="Da ritirare"))
+        pid = self.practice_row("SM-000010", pickup_date=yesterday)
+        with app.db() as conn:
+            conn.execute("UPDATE calendar_events SET linked_practice_id=? WHERE id=?", (pid, event_id))
+        self.handler.send_html = lambda *a, **k: None
+        self.quick(event_id, "stato", {"status": "Ritirato"})
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT pickup_date FROM practices WHERE id=?", (pid,)).fetchone()[0], today.isoformat())
+            note = conn.execute("SELECT old_value,new_value,note FROM practice_history WHERE practice_id=? AND event_type='Modifica Data recupero'", (pid,)).fetchone()
+        self.assertEqual((note["old_value"], note["new_value"]), (yesterday, today.isoformat()))
+        # gia' Ritirato: risalvare non cambia piu' nulla
+        with app.db() as conn:
+            conn.execute("UPDATE practices SET pickup_date=? WHERE id=?", (yesterday, pid))
+        self.quick(event_id, "stato", {"status": "Ritirato"})
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT pickup_date FROM practices WHERE id=?", (pid,)).fetchone()[0], yesterday)
+        # stessa regola dalla modifica completa dell'evento
+        event2 = self.save(self.event_form("Ritiro", start_date=yesterday, end_date=yesterday, event_status="Da ritirare"))
+        pid2 = self.practice_row("SM-000011", pickup_date=yesterday)
+        with app.db() as conn:
+            conn.execute("UPDATE calendar_events SET linked_practice_id=? WHERE id=?", (pid2, event2))
+        self.save(self.event_form("Ritiro", start_date=yesterday, end_date=yesterday, event_status="Ritirato"), event2)
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT pickup_date FROM practices WHERE id=?", (pid2,)).fetchone()[0], today.isoformat())
+
+    def test_practice_created_from_a_pickup_already_collected_uses_the_collection_day(self):
+        today = app.rome_now().date()
+        yesterday = (today - timedelta(days=1)).isoformat()
+        event_id = self.save(self.event_form("Ritiro", start_date=yesterday, end_date=yesterday, event_status="Da ritirare"))
+        self.handler.send_html = lambda *a, **k: None
+        self.quick(event_id, "stato", {"status": "Ritirato"})
+        pages = []
+        self.handler.send_html = lambda html, *a, **k: pages.append(html)
+        self.handler.path = f"/nuova?calendar_event_id={event_id}"
+        self.handler.new_page(self.admin)
+        self.assertIn(f'name="pickup_date" value="{today.isoformat()}"', pages[-1])
+        # ritiro non ancora fatto: resta la data dell'evento
+        event2 = self.save(self.event_form("Ritiro", start_date=yesterday, end_date=yesterday, event_status="Da ritirare"))
+        self.handler.path = f"/nuova?calendar_event_id={event2}"
+        self.handler.new_page(self.admin)
+        self.assertIn(f'name="pickup_date" value="{yesterday}"', pages[-1])
+
     def test_create_practice_prefill_link_and_duplicate_prevention(self):
         event_id = self.save(self.event_form(
             "Ritiro", event_status="Ritirato", client_first_name="Anna", client_last_name="Verdi",
