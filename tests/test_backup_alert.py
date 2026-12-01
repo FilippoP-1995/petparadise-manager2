@@ -59,6 +59,36 @@ class BackupAlertTests(unittest.TestCase):
         with patch.dict(os.environ, env, clear=True):
             self.assertNotIn('id="backupAlert"', app.layout("Prova", '<main class="wrap">contenuto</main>', self.admin))
 
+    def test_remind_me_later_hides_the_banner_until_the_chosen_day_or_a_new_problem(self):
+        # Richiesta esplicita dell'utente (01/12/2026): "Ricordamelo" domani,
+        # tra 1 settimana o tra 1 mese; il problema cambia -> riappare subito.
+        handler = object.__new__(app.App)
+        handler.headers = {"Referer": "/calendario"}
+        redirects = []
+        handler.redirect = lambda path: redirects.append(path)
+        handler.form = lambda: {"giorni": "7", "return_to": "/calendario"}
+        with patch.dict(os.environ, {"RENDER": "true"}), patch("app.BackupRemoteConfig.from_env", return_value=None):
+            page = app.layout("Prova", '<main class="wrap">contenuto</main>', self.admin)
+            self.assertIn('action="/backup/avviso/rimanda"', page)
+            for label in ("Domani", "Tra 1 settimana", "Tra 1 mese"):
+                self.assertIn(label, page)
+            handler.snooze_backup_alert(self.admin)
+            self.assertEqual(redirects, ["/calendario"])
+            self.assertNotIn('id="backupAlert"', app.layout("Prova", '<main class="wrap">contenuto</main>', self.admin))
+            with app.db() as conn:
+                problem = app.backup_health_problem(conn)
+                self.assertTrue(app.backup_alert_snoozed(conn, problem))
+                self.assertTrue(app.backup_alert_snoozed(conn, problem, app.rome_now() + app.timedelta(days=6)))
+                self.assertFalse(app.backup_alert_snoozed(conn, problem, app.rome_now() + app.timedelta(days=8)))
+        # backup configurato ma mai riuscito: problema diverso, l'avviso torna
+        with patch.dict(os.environ, {"RENDER": "true"}), patch("app.BackupRemoteConfig.from_env", return_value=self.config):
+            self.assertIn('id="backupAlert"', app.layout("Prova", '<main class="wrap">contenuto</main>', self.admin))
+        operator = dict(self.admin); operator["role"] = "operatore"
+        errors = []
+        handler.send_error = lambda code, msg=None: errors.append(code)
+        handler.snooze_backup_alert(operator)
+        self.assertEqual(errors, [403])
+
     def test_cron_records_success_failure_and_refused_calls(self):
         handler = object.__new__(app.App)
         handler.headers = {"X-Cron-Secret": "giusto"}

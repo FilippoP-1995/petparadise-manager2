@@ -1840,6 +1840,8 @@ tr.avatar-other td:first-child{border-left:3px solid #c084fc}
 .partner-alert{display:flex;align-items:center;gap:14px;margin:0 0 18px;padding:14px 16px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#0f766e,#14b8a6);border:2px solid #5eead4;box-shadow:0 10px 28px rgba(20,184,166,.35)}
 .backup-alert{display:flex;align-items:center;gap:14px;margin:0 0 18px;padding:14px 16px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#991b1b,#dc2626);border:2px solid #fca5a5;box-shadow:0 10px 28px rgba(220,38,38,.35)}
 .backup-alert .pa-ico{font-size:30px;line-height:1}.backup-alert .pa-body{flex:1;min-width:0}.backup-alert .pa-body b{display:block;font-size:16px}.backup-alert .pa-body span{display:block;font-size:13px;opacity:.95;overflow-wrap:anywhere}
+.backup-alert-later{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px}.backup-alert-later small{font-size:12px;font-weight:700;opacity:.9}
+.backup-alert-snooze{min-height:32px;padding:4px 12px;border:1px solid #fecaca;border-radius:99px;background:#7f1d1d66;color:#fff;font:inherit;font-size:12.5px;font-weight:700;cursor:pointer}.backup-alert-snooze:hover{background:#7f1d1d}
 .backup-alert .pa-btn{flex:none;padding:10px 16px;border-radius:12px;background:#fff;color:#991b1b;font-weight:900;text-decoration:none}
 .practice-trashed-alert{display:flex;align-items:center;gap:14px;margin:0 0 18px;padding:14px 16px;border-radius:18px;color:#fff;background:linear-gradient(135deg,#991b1b,#dc2626);border:2px solid #fca5a5;box-shadow:0 10px 28px rgba(220,38,38,.35);flex-wrap:wrap}
 .practice-trashed-alert .pa-ico{font-size:30px;line-height:1}.practice-trashed-alert .pa-body{flex:1;min-width:200px}.practice-trashed-alert .pa-body b{display:block;font-size:16px}.practice-trashed-alert .pa-body span{display:block;font-size:13px}
@@ -10484,9 +10486,30 @@ def date_time_it_short(value):
     except ValueError:return str(value or "")[:16]
 
 
+# "Ricordamelo piu' tardi" (richiesta esplicita dell'utente, 01/12/2026: la
+# configurazione del backup si fara' un'altra volta). Il rinvio vale per QUEL
+# problema: se il problema cambia (es. backup configurato ma una notte
+# fallisce) l'avviso ricompare subito, senza aspettare la scadenza.
+BACKUP_SNOOZE_OPTIONS = (("1", "Domani"), ("7", "Tra 1 settimana"), ("30", "Tra 1 mese"))
+
+
+def backup_problem_key(problem):
+    import hashlib
+    return hashlib.sha1(str(problem or "").split(" Ultimo backup riuscito:")[0].encode("utf-8")).hexdigest()[:16]
+
+
+def backup_alert_snoozed(conn, problem, current=None):
+    saved={row["key"]:row["value"] for row in conn.execute("SELECT key,value FROM settings WHERE key IN ('backup_alert_snoozed_until','backup_alert_snoozed_problem')")}
+    until=saved.get("backup_alert_snoozed_until") or ""
+    if not until or saved.get("backup_alert_snoozed_problem")!=backup_problem_key(problem):return False
+    current=(current or rome_now()).replace(tzinfo=None).isoformat(timespec="seconds")
+    return current<until
+
+
 def backup_alert_html(problem):
     if not problem:return ""
-    return f'<div id="backupAlert" class="backup-alert" role="alert"><div class="pa-ico">⚠️</div><div class="pa-body"><b>BACKUP DEL GESTIONALE</b><span>{esc(problem)}</span></div><a class="pa-btn" href="/cestino/backup">Dettagli</a></div>'
+    choices=''.join(f'<button class="backup-alert-snooze" type="submit" name="giorni" value="{days}">{label}</button>' for days,label in BACKUP_SNOOZE_OPTIONS)
+    return f'''<div id="backupAlert" class="backup-alert" role="alert"><div class="pa-ico">⚠️</div><div class="pa-body"><b>BACKUP DEL GESTIONALE</b><span>{esc(problem)}</span><form class="backup-alert-later" method="post" action="/backup/avviso/rimanda" onsubmit="this.return_to.value=location.pathname+location.search"><input type="hidden" name="return_to" value=""><small>Ricordamelo:</small>{choices}</form></div><a class="pa-btn" href="/cestino/backup">Dettagli</a></div>'''
 
 
 def partner_alert_html(summary,items):
@@ -10527,6 +10550,7 @@ def layout(title, body, user=None):
             open_reminders_count=conn.execute("SELECT count(*) n FROM reminders WHERE completed_at IS NULL AND read_at IS NULL AND (snoozed_until IS NULL OR snoozed_until<=?)",(now(),)).fetchone()["n"]
             portal_summary=partner_service.pending_summary(conn)
             backup_problem=backup_health_problem(conn) if user["role"]=="admin" else ""
+            if backup_problem and backup_alert_snoozed(conn,backup_problem):backup_problem=""
             portal_items=partner_service.pending_requests(conn,limit=3) if portal_summary["pending"] else []
         portal_badge=f'<span class="notification-badge partner-badge">{portal_summary["pending"] if portal_summary["pending"]<100 else "99+"}</span>' if portal_summary["pending"] else ''
         body=insert_partner_alert(body,partner_alert_html(portal_summary,portal_items))
@@ -10887,6 +10911,7 @@ class App(BaseHTTPRequestHandler):
         if path == "/api/assistente/chat": return self.api_ai_chat(user)
         if path == "/api/assistente/posizione": return self.api_ai_chat_position(user)
         if path == "/nuova": return self.create_practice(user)
+        if path == "/backup/avviso/rimanda": return self.snooze_backup_alert(user)
         if path == "/bilanci/uscite": return self.balance_expense_submit(user)
         if path == "/bilanci/entrate": return self.balance_income_submit(user)
         match = re.fullmatch(r"/bilanci/movimenti/(\d+)/elimina-conferma",path)
@@ -22581,6 +22606,18 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         backup_link='<section class="section"><p class="sub">Non trovi una pratica nemmeno qui? Potrebbe essere stata eliminata definitivamente: cercala nei backup notturni.</p><a class="btn ghost" href="/cestino/backup">Cerca nei backup</a></section>' if user["role"]=="admin" else ''
         body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cestino</h1><div class="sub">Pratiche eliminate ma ancora recuperabili.</div></div><a class="btn ghost" href="/archivio">Torna all archivio</a></div>{content}{backup_link}</main>'''
         self.send_html(layout("Cestino", body, user))
+
+    def snooze_backup_alert(self,user):
+        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore")
+        form=self.form()
+        days=form.get("giorni","7")
+        days=int(days) if days in dict(BACKUP_SNOOZE_OPTIONS) else 7
+        with db() as c:
+            problem=backup_health_problem(c)
+            until=(rome_now().replace(tzinfo=None)+timedelta(days=days)).isoformat(timespec="seconds")
+            for key,value in (("backup_alert_snoozed_until",until),("backup_alert_snoozed_problem",backup_problem_key(problem))):
+                c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",(key,value))
+        self.redirect(safe_return_path(form.get("return_to") or self.headers.get("Referer"),"/"))
 
     def backup_lookup_page(self,user):
         """Cerca una pratica dentro un backup notturno (richiesta esplicita
