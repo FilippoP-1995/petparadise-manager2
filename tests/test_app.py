@@ -6684,6 +6684,11 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.calendar_event_form(admin)
         page_l = rendered[-1]
         self.assertIn('<option selected>Livorno</option>', page_l)
+        # 01/12/2026: aperta come "Riconsegna in sede" ma deve avere anche il
+        # campo Zona (nascosto), che compare se si passa a "Riconsegna".
+        self.assertIn('class="calendar-tap-card calendar-zone-field lookup" data-calendar-types="Ritiro|Riconsegna" hidden', page_l)
+        self.assertIn('<input name="zone"', page_l)
+        self.assertIn('data-calendar-types="Ritiro in sede|Riconsegna in sede" >', page_l)
         rendered.clear()
         self.handler.path = f"/calendario/nuovo?linked_practice_id={pid_v}"
         self.handler.calendar_event_form(admin)
