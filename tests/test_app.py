@@ -1485,7 +1485,7 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.path="/fatture"
         self.handler.invoices_page(admin)
         page=rendered[-1]
-        reminders_section=page.split('Da fatturare</h2>')[1]
+        reminders_section=page.split('Da fatturare</h2>')[1].split('</section>')[0]  # 02/12/2026: ora e' il primo elenco
         self.assertIn(f'/pratiche/{no_flag_pid}',reminders_section)
         self.assertNotIn(f'/pratiche/{movement_pid}',reminders_section)
         self.assertNotIn(f'/pratiche/{vet_zero_pid}',reminders_section)
@@ -1500,6 +1500,9 @@ class PetParadiseTests(unittest.TestCase):
         # Con il filtro Tipo di default (Entrambe) compaiono entrambe le
         # sezioni, come due elenchi distinti.
         self.assertIn('Fatture emesse</h2>',page)
+        # 02/12/2026: prima "Da fatturare", poi le fatture emesse; elenchi richiudibili
+        self.assertLess(page.index('Da fatturare</h2>'),page.index('Fatture emesse</h2>'))
+        self.assertIn('<section class="section collapsible fatture-list"><h2>Da fatturare</h2>',page)
         self.assertIn('Da fatturare</h2>',page)
 
     def test_invoices_page_tipo_filter_shows_only_the_selected_list(self):
