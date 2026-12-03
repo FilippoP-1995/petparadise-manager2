@@ -11082,6 +11082,7 @@ class App(BaseHTTPRequestHandler):
         if match: return self.restore_practice(user, int(match.group(1)))
         match = re.fullmatch(r"/pratiche/(\d+)/elimina-definitiva", path)
         if match: return self.permanent_delete_practice(user, int(match.group(1)))
+        if path == "/cestino/svuota": return self.empty_trash(user)
         self.send_error(404)
 
     def login_page(self, error=""):
@@ -22603,8 +22604,15 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             content=f'''<div class="trash-note">Le pratiche nel Cestino non compaiono in Dashboard e Archivio. Ripristinale se sono state eliminate per errore.</div><div class="tablebox"><table class="premium-table"><thead><tr><th>Data recupero</th><th>Pratica</th><th>Animale</th><th>Speditore</th><th>Veterinario</th><th>Azioni</th></tr></thead><tbody>{''.join(body_rows)}</tbody></table></div>'''
         else:
             content='<section class="section empty-state">Il Cestino e vuoto.</section>'
+        empty_html=''
+        if rows and user["role"]=="admin":
+            q=parse_qs(urlparse(getattr(self,"path","")).query)
+            empty_html=f'''<section class="section collapsible collapsed trash-empty"><h2>Svuota cestino</h2><p class="sub"><b>Elimina definitivamente tutte le {len(rows)} pratiche nel Cestino</b>, con i loro DDT e messaggi collegati. L'operazione <b>non si può annullare</b>: dopo non si possono più ripristinare. Attenzione: se i backup notturni non sono attivi, non resta nessuna copia.</p><form method="post" action="/cestino/svuota" onsubmit="return confirm('Eliminare definitivamente tutte le {len(rows)} pratiche nel Cestino? Non si potrà tornare indietro.')"><input type="hidden" name="expected_count" value="{len(rows)}"><div class="fields"><div class="field full"><label>Per confermare scrivi SVUOTA CESTINO</label><input name="confirm_empty" autocomplete="off" placeholder="SVUOTA CESTINO" required pattern="[Ss][Vv][Uu][Oo][Tt][Aa] [Cc][Ee][Ss][Tt][Ii][Nn][Oo]"></div></div><button class="btn danger-btn" style="margin-top:12px">Svuota cestino</button></form></section>'''
+        if rows is not None:
+            done=(parse_qs(urlparse(getattr(self,"path","")).query).get("svuotato") or [""])[0]
+            if done.isdigit():content=f'<div class="flash">Cestino svuotato: {int(done)} pratiche eliminate definitivamente.</div>'+content
         backup_link='<section class="section"><p class="sub">Non trovi una pratica nemmeno qui? Potrebbe essere stata eliminata definitivamente: cercala nei backup notturni.</p><a class="btn ghost" href="/cestino/backup">Cerca nei backup</a></section>' if user["role"]=="admin" else ''
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cestino</h1><div class="sub">Pratiche eliminate ma ancora recuperabili.</div></div><a class="btn ghost" href="/archivio">Torna all archivio</a></div>{content}{backup_link}</main>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cestino</h1><div class="sub">Pratiche eliminate ma ancora recuperabili.</div></div><a class="btn ghost" href="/archivio">Torna all archivio</a></div>{content}{empty_html}{backup_link}</main>'''
         self.send_html(layout("Cestino", body, user))
 
     def snooze_backup_alert(self,user):
@@ -22785,6 +22793,64 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             print(traceback.format_exc(), flush=True)
             return self.error_page("Errore ripristino", f"Non sono riuscito a ripristinare la pratica. Dettaglio: {type(exc).__name__}: {exc}", "/cestino")
 
+    def permanently_delete_trashed_practice(self,c,p):
+        """Cancellazione definitiva di UNA pratica gia' nel Cestino (stesse
+        righe di sempre, usata dal tasto della singola pratica e da "Svuota
+        cestino"). Ritorna i PDF da rimuovere dal disco dopo il commit."""
+        pid=p["id"];pdf_names=[]
+        if p["ddt_pdf"]:
+            pdf_names.append(p["ddt_pdf"])
+        if p["practice_number"]:
+            pdf_names.append(f"DCS-BOZZA-{p['practice_number']}.pdf")
+        c.execute("DELETE FROM whatsapp_messages WHERE practice_id=?",(pid,))
+        c.execute("DELETE FROM whatsapp_inbound_messages WHERE practice_id=?",(pid,))
+        c.execute("UPDATE veterinarian_vouchers SET practice_id=NULL, note=COALESCE(note,'') || ' - pratica eliminata definitivamente' WHERE practice_id=?",(pid,))
+        c.execute("DELETE FROM practice_history WHERE practice_id=?",(pid,))
+        c.execute("DELETE FROM practices WHERE id=?",(pid,))
+        return pdf_names
+
+    def remove_practice_pdfs(self,pdf_names):
+        for name in pdf_names:
+            try:
+                path=(DDT_DIR / name).resolve()
+                if str(path).startswith(str(DDT_DIR.resolve())) and path.exists():
+                    path.unlink()
+            except Exception:
+                print(f"[PERMANENT_DELETE] PDF non eliminato: {name}", flush=True)
+                print(traceback.format_exc(), flush=True)
+
+    def empty_trash(self,user):
+        """"Svuota cestino" (richiesta esplicita dell'utente, 03/12/2026):
+        elimina definitivamente TUTTE le pratiche nel Cestino, una per una con
+        la stessa operazione del tasto singolo. Solo amministratore, conferma
+        scritta "SVUOTA CESTINO". Ogni pratica e' in un proprio SAVEPOINT: se
+        una non si puo' eliminare resta nel Cestino e le altre proseguono."""
+        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può svuotare il Cestino")
+        f=self.form()
+        if f.get("confirm_empty","").strip().upper()!="SVUOTA CESTINO":
+            return self.error_page("Conferma mancante","Per svuotare il Cestino scrivi SVUOTA CESTINO nel campo di conferma.","/cestino")
+        expected=f.get("expected_count","").strip()
+        pdf_names=[];deleted=0;failed=[]
+        with db() as c:
+            rows=c.execute("SELECT * FROM practices WHERE deleted_at IS NOT NULL AND deleted_at<>'' ORDER BY id").fetchall()
+            if expected.isdigit() and int(expected)!=len(rows):
+                return self.error_page("Cestino cambiato","Nel frattempo il contenuto del Cestino è cambiato: ricontrolla l'elenco e ripeti l'operazione.","/cestino")
+            for p in rows:
+                c.execute("SAVEPOINT empty_trash_item")
+                try:
+                    names=self.permanently_delete_trashed_practice(c,p)
+                    c.execute("RELEASE SAVEPOINT empty_trash_item")
+                    pdf_names.extend(names);deleted+=1
+                except sqlite3.Error:
+                    c.execute("ROLLBACK TO SAVEPOINT empty_trash_item");c.execute("RELEASE SAVEPOINT empty_trash_item")
+                    print(f"[EMPTY_TRASH] pratica {p['id']} non eliminata\n{traceback.format_exc()}",flush=True)
+                    failed.append(p["original_practice_number"] or p["practice_number"] or str(p["id"]))
+            print(f"[EMPTY_TRASH] eliminate={deleted} non_eliminate={len(failed)} da={user['id']}",flush=True)
+        self.remove_practice_pdfs(pdf_names)
+        if failed:
+            return self.error_page("Cestino svuotato in parte",f"Eliminate definitivamente {deleted} pratiche. Non è stato possibile eliminare: {', '.join(failed)} (restano nel Cestino).","/cestino")
+        self.redirect(f"/cestino?svuotato={deleted}")
+
     def permanent_delete_practice(self,user,pid):
         f=self.form()
         if f.get("confirm_delete","").strip().upper() != "ELIMINA DEFINITIVAMENTE":
@@ -22797,23 +22863,8 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
                     return self.redirect("/cestino")
                 if not ("deleted_at" in p.keys() and p["deleted_at"]):
                     return self.error_page("Operazione non consentita", "La pratica deve prima essere spostata nel Cestino.", f"/pratiche/{pid}")
-                if p["ddt_pdf"]:
-                    pdf_names.append(p["ddt_pdf"])
-                if p["practice_number"]:
-                    pdf_names.append(f"DCS-BOZZA-{p['practice_number']}.pdf")
-                c.execute("DELETE FROM whatsapp_messages WHERE practice_id=?",(pid,))
-                c.execute("DELETE FROM whatsapp_inbound_messages WHERE practice_id=?",(pid,))
-                c.execute("UPDATE veterinarian_vouchers SET practice_id=NULL, note=COALESCE(note,'') || ' - pratica eliminata definitivamente' WHERE practice_id=?",(pid,))
-                c.execute("DELETE FROM practice_history WHERE practice_id=?",(pid,))
-                c.execute("DELETE FROM practices WHERE id=?",(pid,))
-            for name in pdf_names:
-                try:
-                    path=(DDT_DIR / name).resolve()
-                    if str(path).startswith(str(DDT_DIR.resolve())) and path.exists():
-                        path.unlink()
-                except Exception:
-                    print(f"[PERMANENT_DELETE] PDF non eliminato: {name}", flush=True)
-                    print(traceback.format_exc(), flush=True)
+                pdf_names=self.permanently_delete_trashed_practice(c,p)
+            self.remove_practice_pdfs(pdf_names)
             self.redirect("/cestino")
         except Exception as exc:
             print("[PERMANENT_DELETE] errore cancellazione definitiva", flush=True)
