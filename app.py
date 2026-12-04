@@ -675,6 +675,28 @@ def init_db():
         -- es. pratiche ritirate a Empoli portate a Livorno per cremazione o
         -- smaltimento. La Sede della pratica resta invariata (scelta
         -- dell'utente): il trasporto e' solo traccia e nota.
+        -- Scarichi delle singole (richiesta esplicita dell'utente,
+        -- 05/12/2026): registro delle cremazioni singole effettuate, per data
+        -- (provenienza di solito Livorno, destinazione "Scarico"). Lo stato
+        -- della pratica non cambia: e' solo traccia.
+        CREATE TABLE IF NOT EXISTS single_discharges (
+          id INTEGER PRIMARY KEY,
+          discharge_date TEXT NOT NULL,
+          from_site TEXT NOT NULL,
+          destination TEXT NOT NULL DEFAULT 'Scarico',
+          notes TEXT,
+          created_at TEXT NOT NULL,
+          created_by INTEGER REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS single_discharge_practices (
+          id INTEGER PRIMARY KEY,
+          discharge_id INTEGER NOT NULL REFERENCES single_discharges(id) ON DELETE CASCADE,
+          practice_id INTEGER NOT NULL REFERENCES practices(id) ON DELETE CASCADE,
+          added_at TEXT NOT NULL,
+          added_by INTEGER REFERENCES users(id),
+          UNIQUE(discharge_id,practice_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_single_discharge_practices_practice ON single_discharge_practices(practice_id);
         CREATE TABLE IF NOT EXISTS site_transfers (
           id INTEGER PRIMARY KEY,
           from_site TEXT NOT NULL,
@@ -4056,6 +4078,16 @@ function disposalApplySource(select){
     if(off){const input=row.querySelector('.disposal-pick-input');if(input&&input.checked){input.checked=false;row.classList.remove('is-picked');}}
   });
   const main=document.querySelector('main.disposal-selecting');if(main&&typeof disposalUpdateSelection==='function')disposalUpdateSelection(main);
+}
+// Scarico singole dal riepilogo pratica: con una data a mano che ha gia' uno
+// scarico, avvisa che la pratica finira' in quello.
+function singleDischargeSubmit(form){
+  const chosen=form.discharge_id.value,day=form.discharge_date.value;
+  if(!chosen&&!day){alert('Scegli uno scarico oppure indica la data.');return false;}
+  if(chosen)return true;
+  let dates={};try{dates=JSON.parse(form.dataset.existingDates||'{}');}catch(e){}
+  if(dates[day])return confirm('Esiste già uno scarico il '+dates[day]+': la pratica verrà aggiunta a quello scarico. Continuare?');
+  return confirm('Creare un nuovo scarico in questa data con questa pratica?');
 }
 function disposalSubmitSelection(button){
   const main=disposalSelectionMain(button);
@@ -10921,6 +10953,8 @@ class App(BaseHTTPRequestHandler):
         if match: return self.calendar_event_detail(user,int(match.group(1)))
         if path == "/smaltimenti": return self.disposal_page(user)
         if path == "/trasporti": return self.transfers_page(user)
+        match = re.fullmatch(r"/smaltimenti/singole/(\d+)",path)
+        if match: return self.single_discharge_detail(user,int(match.group(1)))
         match = re.fullmatch(r"/smaltimenti/storico/(\d+)",path)
         if match: return self.disposal_batch_detail(user,int(match.group(1)))
         if path == "/programma-cremazioni": return self.cremation_schedule(user)
@@ -11074,6 +11108,11 @@ class App(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/trasporti/(\d+)/(aggiungi|togli|effettuato|elimina)", path)
         if match: return self.transfer_action(user, int(match.group(1)), match.group(2))
         if path == "/smaltimenti/ditte": return self.disposal_company_save(user)
+        if path == "/smaltimenti/singole/nuovo": return self.single_discharge_create(user)
+        match = re.fullmatch(r"/smaltimenti/singole/(\d+)/togli", path)
+        if match: return self.single_discharge_remove(user, int(match.group(1)))
+        match = re.fullmatch(r"/pratiche/(\d+)/scarico-singole", path)
+        if match: return self.single_discharge_assign(user, int(match.group(1)))
         match = re.fullmatch(r"/smaltimenti/storico/(\d+)/luogo", path)
         if match: return self.disposal_batch_destination_save(user, int(match.group(1)))
         match = re.fullmatch(r"/smaltimenti/ditte/(\d+)/disattiva", path)
@@ -17010,6 +17049,7 @@ class App(BaseHTTPRequestHandler):
             eligible=self.disposal_eligible_practices(c,date_from,date_to)
             already_done=self.disposal_already_done_practices(c,date_from,date_to)
             companies=c.execute("SELECT * FROM disposal_companies WHERE active=1 ORDER BY name").fetchall()
+            single_discharges_html=self.single_discharges_section(c)
             history=c.execute("""SELECT b.*,u.display_name FROM disposal_batches b LEFT JOIN users u ON u.id=b.confirmed_by
                                  ORDER BY b.confirmed_at DESC""").fetchall()
         def build_groups(pending_rows,done_rows):
@@ -17089,7 +17129,7 @@ class App(BaseHTTPRequestHandler):
         history_rows=''.join(f'''<tr><td>{esc(date_it(b["confirmed_at"]))}</td><td>{esc(date_it(b["period_from"]))} → {esc(date_it(b["period_to"]))}</td><td><b>{b["total_count"]}</b></td><td>{esc(b["destination_label"] or "-")}</td><td>{esc(b["display_name"] or "-")}</td><td><a class="btn ghost" href="/smaltimenti/storico/{b["id"]}?return_to={quote(getattr(self,"path",""),safe="")}">Apri</a></td></tr>''' for b in history) or '<tr><td colspan="6" class="sub">Nessuno scarico registrato.</td></tr>'
         stato_options=''.join(f'<option value="{esc(value)}"{" selected" if stato_filter==value else ""}>{esc(label)}</option>' for value,label in (("","Tutte"),("da_confermare","Da confermare"),("smaltito","Già smaltite")))
         history_closed="storico" in collapsed_sections
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Smaltimenti</h1><p class="sub">Conferimenti periodici delle cremazioni collettive alla ditta esterna di smaltimento.</p></div></div>{error_html}<section class="section"><h2>Periodo</h2><form method="get"><div class="fields"><div class="field"><label>Dal</label><input type="date" name="dal" value="{esc(date_from)}"></div><div class="field"><label>Al</label><input type="date" name="al" value="{esc(date_to)}"></div><div class="field"><label>Stato pratica</label><select name="stato">{stato_options}</select></div></div><button class="btn" style="margin-top:12px">Applica periodo</button></form></section><section class="section"><h2>Riepilogo periodo {esc(date_it(date_from))} - {esc(date_it(date_to))}</h2><div class="kvs">{breakdown_summary or '<span class="sub">Nessun dato per il periodo selezionato.</span>'}<div class="kv"><small>Totale generale</small><b>{total_count+total_already}</b><small>{total_count} da confermare · {total_already} già smaltite</small></div></div>{destination_html if total_count else ""}<div class="actions" style="margin-top:14px">{confirm_form}</div></section>{filter_note}{''.join(group_sections)}<section class="tablebox disposal-tablebox"><div class="section-collapse-head"><h2>Storico scarichi</h2><button type="button" class="collapse-toggle" aria-expanded="{"false" if history_closed else "true"}" data-persist-key="storico" data-persist-endpoint="/smaltimenti/sezione-stato" onclick="toggleCollapsibleSection(this)">{"+" if history_closed else "−"}</button></div><div class="collapsible-body"{" hidden" if history_closed else ""}><table><thead><tr><th>Data conferma</th><th>Periodo</th><th>Totale animali</th><th>Luogo di scarico</th><th>Confermato da</th><th></th></tr></thead><tbody>{history_rows}</tbody></table></div></section>{self.disposal_companies_section(companies)}{selection_html}</main>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Smaltimenti</h1><p class="sub">Conferimenti periodici delle cremazioni collettive alla ditta esterna di smaltimento.</p></div></div>{error_html}<section class="section"><h2>Periodo</h2><form method="get"><div class="fields"><div class="field"><label>Dal</label><input type="date" name="dal" value="{esc(date_from)}"></div><div class="field"><label>Al</label><input type="date" name="al" value="{esc(date_to)}"></div><div class="field"><label>Stato pratica</label><select name="stato">{stato_options}</select></div></div><button class="btn" style="margin-top:12px">Applica periodo</button></form></section><section class="section"><h2>Riepilogo periodo {esc(date_it(date_from))} - {esc(date_it(date_to))}</h2><div class="kvs">{breakdown_summary or '<span class="sub">Nessun dato per il periodo selezionato.</span>'}<div class="kv"><small>Totale generale</small><b>{total_count+total_already}</b><small>{total_count} da confermare · {total_already} già smaltite</small></div></div>{destination_html if total_count else ""}<div class="actions" style="margin-top:14px">{confirm_form}</div></section>{filter_note}{''.join(group_sections)}<section class="tablebox disposal-tablebox"><div class="section-collapse-head"><h2>Storico scarichi</h2><button type="button" class="collapse-toggle" aria-expanded="{"false" if history_closed else "true"}" data-persist-key="storico" data-persist-endpoint="/smaltimenti/sezione-stato" onclick="toggleCollapsibleSection(this)">{"+" if history_closed else "−"}</button></div><div class="collapsible-body"{" hidden" if history_closed else ""}><table><thead><tr><th>Data conferma</th><th>Periodo</th><th>Totale animali</th><th>Luogo di scarico</th><th>Confermato da</th><th></th></tr></thead><tbody>{history_rows}</tbody></table></div></section>{single_discharges_html}{self.disposal_companies_section(companies)}{selection_html}</main>'''
         self.send_html(layout("Smaltimenti",body,user))
 
     def disposal_confirm(self,user):
@@ -17173,6 +17213,118 @@ class App(BaseHTTPRequestHandler):
                       (company_id,label,json.dumps(details,ensure_ascii=False) if details else None,stamp,user["id"],batch_id))
             print(f"[DISPOSAL_DESTINATION] scarico={batch_id} luogo={label!r} prima={batch['destination_label']!r} da={user['id']}",flush=True)
         self.redirect(f"/smaltimenti/storico/{batch_id}")
+
+    # --- Scarichi delle singole (richiesta esplicita dell'utente, 05/12/2026) ---
+    def single_discharge_add(self,c,discharge,practice,user_id,stamp):
+        if (practice["service_type"] or "")=="Cremazione collettiva":return f'{practice["practice_number"]} è una collettiva: negli scarichi delle singole entrano solo cremazioni singole.'
+        if practice["deleted_at"]:return f'{practice["practice_number"]} è nel Cestino.'
+        other=c.execute("SELECT d.* FROM single_discharge_practices sp JOIN single_discharges d ON d.id=sp.discharge_id WHERE sp.practice_id=?",(practice["id"],)).fetchone()
+        if other:
+            if other["id"]==discharge["id"]:return ""
+            return f'{practice["practice_number"]} è già nello scarico del {date_it(other["discharge_date"])}.'
+        c.execute("INSERT INTO single_discharge_practices(discharge_id,practice_id,added_at,added_by) VALUES(?,?,?,?)",(discharge["id"],practice["id"],stamp,user_id))
+        c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,user_id,created_at) VALUES(?,?,?,?,?,?)",
+                  (practice["id"],"Scarico singole","",f'Aggiunta allo scarico del {date_it(discharge["discharge_date"])} ({discharge["from_site"]} → {discharge["destination"]})',user_id,stamp))
+        return ""
+
+    def single_discharge_create(self,user):
+        f=self.form();stamp=now()
+        day=f.get("discharge_date","");from_site=f.get("from_site","Livorno")
+        try:date.fromisoformat(day)
+        except ValueError:return self.disposal_page(user,error="Indica la data dello scarico delle singole.")
+        if from_site not in ("Livorno","Empoli"):return self.disposal_page(user,error="Sede di provenienza non valida.")
+        ids=[int(x) for x in str(f.get("practice_ids") or "").split(",") if x.strip().isdigit()]
+        if not ids:return self.disposal_page(user,error="Seleziona almeno una cremazione singola.")
+        with db() as c:
+            did=c.execute("INSERT INTO single_discharges(discharge_date,from_site,destination,notes,created_at,created_by) VALUES(?,?,'Scarico',?,?,?)",
+                          (day,from_site,(f.get("notes") or "").strip()[:500],stamp,user["id"])).lastrowid
+            discharge=c.execute("SELECT * FROM single_discharges WHERE id=?",(did,)).fetchone()
+            errors=[]
+            for pid in ids:
+                practice=c.execute("SELECT * FROM practices WHERE id=?",(pid,)).fetchone()
+                if practice:
+                    error=self.single_discharge_add(c,discharge,practice,user["id"],stamp)
+                    if error:errors.append(error)
+            if errors:
+                c.rollback()
+                return self.disposal_page(user,error="Scarico non creato: "+" ".join(errors))
+        self.redirect(f"/smaltimenti/singole/{did}")
+
+    def single_discharge_assign(self,user,pid):
+        f=self.form();stamp=now();back=f"/pratiche/{pid}"
+        with db() as c:
+            practice=c.execute("SELECT * FROM practices WHERE id=?",(pid,)).fetchone()
+            if not practice:return self.send_error(404)
+            discharge=None
+            if str(f.get("discharge_id","")).isdigit():
+                discharge=c.execute("SELECT * FROM single_discharges WHERE id=?",(int(f["discharge_id"]),)).fetchone()
+            else:
+                day=f.get("discharge_date","")
+                try:date.fromisoformat(day)
+                except ValueError:return self.error_page("Data non valida","Scegli uno scarico o indica la data dello scarico.",back)
+                # Esiste gia' uno scarico in quella data: ci va dentro (l'utente
+                # e' stato avvisato nella finestra prima di confermare).
+                discharge=c.execute("SELECT * FROM single_discharges WHERE discharge_date=? ORDER BY id LIMIT 1",(day,)).fetchone()
+                if not discharge:
+                    from_site=practice["destination_branch"] if practice["destination_branch"] in ("Livorno","Empoli") else "Livorno"
+                    did=c.execute("INSERT INTO single_discharges(discharge_date,from_site,destination,created_at,created_by) VALUES(?,?,'Scarico',?,?)",(day,from_site,stamp,user["id"])).lastrowid
+                    discharge=c.execute("SELECT * FROM single_discharges WHERE id=?",(did,)).fetchone()
+            if not discharge:return self.send_error(404)
+            error=self.single_discharge_add(c,discharge,practice,user["id"],stamp)
+            if error:
+                c.rollback()
+                return self.error_page("Pratica non aggiunta",error,back)
+        self.redirect(back)
+
+    def single_discharge_remove(self,user,did):
+        f=self.form();stamp=now()
+        pid=int(f.get("practice_id")) if str(f.get("practice_id","")).isdigit() else 0
+        back=safe_return_path(f.get("return_to"),f"/smaltimenti/singole/{did}")
+        with db() as c:
+            discharge=c.execute("SELECT * FROM single_discharges WHERE id=?",(did,)).fetchone()
+            if not discharge:return self.send_error(404)
+            if c.execute("DELETE FROM single_discharge_practices WHERE discharge_id=? AND practice_id=?",(did,pid)).rowcount:
+                c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,user_id,created_at) VALUES(?,?,?,?,?,?)",
+                          (pid,"Scarico singole",f'Nello scarico del {date_it(discharge["discharge_date"])}',"Tolta dallo scarico",user["id"],stamp))
+        self.redirect(back)
+
+    def single_discharge_candidates(self,c):
+        return c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND COALESCE(service_type,'')<>'Cremazione collettiva'
+                            AND status<>'Da ritirare' AND id NOT IN (SELECT practice_id FROM single_discharge_practices)
+                            ORDER BY COALESCE(NULLIF(pickup_date,''),created_at) DESC,id DESC LIMIT 400""").fetchall()
+
+    def single_discharges_section(self,c):
+        rows=c.execute("""SELECT d.*,(SELECT count(*) FROM single_discharge_practices sp WHERE sp.discharge_id=d.id) n
+                          FROM single_discharges d ORDER BY d.discharge_date DESC,d.id DESC LIMIT 200""").fetchall()
+        candidates=self.single_discharge_candidates(c)
+        today=rome_now().date().isoformat()
+        picks=''.join(f'<label class="transfer-candidate" data-branch="{esc(p["destination_branch"] or "")}"><input type="checkbox" value="{p["id"]}" data-single-pick> <b>{esc(p["practice_number"])}</b> {esc(p["animal_name"] or "")} <small>{esc(p["species"] or "")} · {esc(p["destination_branch"] or "-")} · {esc(p["status"] or "")} · {esc(date_it(p["pickup_date"] or p["created_at"][:10]))}</small></label>' for p in candidates) or '<p class="sub">Nessuna cremazione singola da inserire.</p>'
+        table=''.join(f'<tr class="practice-row-link" onclick="location.href=\'/smaltimenti/singole/{d["id"]}\'"><td><b>{esc(date_it(d["discharge_date"]))}</b></td><td>{esc(d["from_site"])} → {esc(d["destination"])}</td><td>{d["n"]}</td><td><a class="btn ghost" href="/smaltimenti/singole/{d["id"]}">Apri</a></td></tr>' for d in rows) or '<tr><td colspan="4" class="sub">Nessuno scarico delle singole.</td></tr>'
+        return f'''<section class="section collapsible" id="scarichiSingole"><h2>Scarichi delle singole</h2><p class="sub">Registro delle cremazioni singole effettuate, per data. Lo stato delle pratiche non cambia.</p><details class="transfer-new"><summary><span class="btn">+ Nuovo scarico singole</span></summary><form method="post" action="/smaltimenti/singole/nuovo" onsubmit="this.practice_ids.value=[...this.querySelectorAll('[data-single-pick]:checked')].map(x=>x.value).join(',');if(!this.practice_ids.value){{alert('Seleziona almeno una cremazione singola');return false}}return confirm('Creare lo scarico con le singole selezionate?')"><input type="hidden" name="practice_ids"><div class="fields"><div class="field"><label>Data dello scarico</label><input type="date" name="discharge_date" value="{today}" required></div><div class="field"><label>Sede di provenienza</label><select name="from_site"><option selected>Livorno</option><option>Empoli</option></select></div><div class="field"><label>Destinazione</label><input value="Scarico" disabled></div><div class="field"><label>Note</label><input name="notes" maxlength="500" placeholder="Facoltative"></div></div><div class="transfer-candidates" style="margin-top:10px">{picks}</div><button class="btn" style="margin-top:10px">Crea scarico</button></form></details><div class="tablebox fatture-tablebox"><table><thead><tr><th>Data</th><th>Percorso</th><th>Animali</th><th></th></tr></thead><tbody>{table}</tbody></table></div></section>'''
+
+    def single_discharge_detail(self,user,did):
+        with db() as c:
+            d=c.execute("SELECT d.*,u.display_name FROM single_discharges d LEFT JOIN users u ON u.id=d.created_by WHERE d.id=?",(did,)).fetchone()
+            if not d:return self.send_error(404)
+            practices=c.execute("""SELECT p.* FROM single_discharge_practices sp JOIN practices p ON p.id=sp.practice_id WHERE sp.discharge_id=? ORDER BY p.practice_number""",(did,)).fetchall()
+        rows=''.join(f'''<tr><td><a href="/pratiche/{p["id"]}"><b>{esc(p["practice_number"])}</b></a>{' <span class="badge tag-red">NEL CESTINO</span>' if p["deleted_at"] else ''}</td><td>{esc(p["animal_name"] or "-")}</td><td>{esc(p["species"] or "")}</td><td>{esc(kg_it(money_value(p["estimated_weight"])) if p["estimated_weight"] else "-")}</td><td>{esc(p["destination_branch"] or "-")}</td><td><form method="post" action="/smaltimenti/singole/{did}/togli" onsubmit="return confirm('Togliere la pratica da questo scarico?')"><input type="hidden" name="practice_id" value="{p["id"]}"><button class="btn ghost" type="submit">Togli</button></form></td></tr>''' for p in practices) or '<tr><td colspan="6" class="sub">Nessuna pratica.</td></tr>'
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Scarico singole del {esc(date_it(d["discharge_date"]))}</h1><p class="sub">{esc(d["from_site"])} → {esc(d["destination"])} · {len(practices)} animal{"e" if len(practices)==1 else "i"} · creato da {esc(d["display_name"] or "-")}</p>{f'<p class="sub">{esc(d["notes"])}</p>' if d["notes"] else ''}</div><a class="btn ghost" href="/smaltimenti#scarichiSingole">Torna a Smaltimenti</a></div><section class="tablebox disposal-tablebox"><table><thead><tr><th>Pratica</th><th>Animale</th><th>Specie</th><th>Peso</th><th>Sede</th><th></th></tr></thead><tbody>{rows}</tbody></table></section></main>'''
+        self.send_html(layout("Scarico singole",body,user))
+
+    def practice_single_discharge_section(self,c,p):
+        if (p["service_type"] or "")=="Cremazione collettiva":return ""
+        pid=p["id"]
+        current=c.execute("SELECT d.* FROM single_discharge_practices sp JOIN single_discharges d ON d.id=sp.discharge_id WHERE sp.practice_id=?",(pid,)).fetchone()
+        if current:
+            content=f'''<p><b>Nello scarico del {esc(date_it(current["discharge_date"]))}</b> · {esc(current["from_site"])} → {esc(current["destination"])} · <a href="/smaltimenti/singole/{current["id"]}">apri</a></p><form method="post" action="/smaltimenti/singole/{current["id"]}/togli" onsubmit="return confirm('Togliere la pratica da questo scarico?')"><input type="hidden" name="practice_id" value="{pid}"><input type="hidden" name="return_to" value="/pratiche/{pid}"><button class="btn ghost" type="submit">Togli dallo scarico</button></form>'''
+        elif p["deleted_at"]:
+            content='<p class="sub">Pratica nel Cestino.</p>'
+        else:
+            discharges=c.execute("SELECT * FROM single_discharges ORDER BY discharge_date DESC,id DESC LIMIT 100").fetchall()
+            opts=''.join(f'<option value="{d["id"]}">{esc(date_it(d["discharge_date"]))} · {esc(d["from_site"])} → {esc(d["destination"])}</option>' for d in discharges)
+            dates=json.dumps({d["discharge_date"]:date_it(d["discharge_date"]) for d in discharges})
+            content=f'''<form method="post" action="/pratiche/{pid}/scarico-singole" class="transfer-add" data-existing-dates='{esc(dates)}' onsubmit="return singleDischargeSubmit(this)"><div class="fields"><div class="field"><label>Scarico già creato</label><select name="discharge_id"><option value="">Scegli uno scarico…</option>{opts}</select></div><div class="field"><label>Oppure data dello scarico</label><input type="date" name="discharge_date"></div></div><button class="btn" style="margin-top:10px">Aggiungi allo scarico</button></form>'''
+        return f'<div class="section collapsible"><h2>Scarico singole</h2>{content}</div>'
 
     def disposal_companies_section(self,companies):
         rows=[]
@@ -21752,6 +21904,7 @@ class App(BaseHTTPRequestHandler):
         created_animation=created_celebration_html('ppm_practice_created')
         with db() as c:
             transfer_section=self.practice_transfer_section(c,p)
+            single_discharge_section=self.practice_single_discharge_section(c,p)
         body=f"""{created_animation}
         <main class="wrap">
           <div class="titlebar"><div><h1>{esc(p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← Torna alla pagina precedente</a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
@@ -21761,6 +21914,7 @@ class App(BaseHTTPRequestHandler):
               <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div><div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div><div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div></div></div>
               <div class="section"><h2>Note</h2><p>{esc(p['notes']) or '<span class="sub">Nessuna nota.</span>'}</p></div>
               {transfer_section}
+              {single_discharge_section}
               {economic_block}
               {movement_invoice_section}
               <div class="section"><h2>Firma proprietario</h2><p class="sub">{'Firma salvata.' if p['signature_data'] else 'Firma non ancora salvata.'}</p><a class="btn ghost" href="/pratiche/{pid}/firma">Apri firma</a></div>
