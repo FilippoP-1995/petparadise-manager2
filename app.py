@@ -10739,8 +10739,7 @@ def bulk_delete_details(c, ids):
         items=one("SELECT COUNT(*) n FROM practice_items WHERE practice_id=?")["n"]
         whatsapp=one("SELECT COUNT(*) n FROM whatsapp_messages WHERE practice_id=?")["n"]+one("SELECT COUNT(*) n FROM whatsapp_inbound_messages WHERE practice_id=?")["n"]
         history=one("SELECT COUNT(*) n FROM practice_history WHERE practice_id=?")["n"]
-        vouchers=c.execute("SELECT id,status FROM veterinarian_vouchers WHERE practice_id=? AND id IS NOT ?",(pid,p["used_voucher_id"])).fetchall()
-        used_voucher=c.execute("SELECT id,status FROM veterinarian_vouchers WHERE id=?",(p["used_voucher_id"],)).fetchone() if p["used_voucher_id"] else None
+        vouchers=c.execute("SELECT id,status FROM veterinarian_vouchers WHERE practice_id=?",(pid,)).fetchall()
         events=c.execute("SELECT id,title,start_at FROM calendar_events WHERE linked_practice_id=? ORDER BY start_at",(pid,)).fetchall()
         urn_moves=one("SELECT COUNT(*) n FROM urn_movements WHERE practice_id=?")["n"]
         disposals=c.execute("SELECT b.id,b.period_from,b.period_to FROM disposal_batch_practices x JOIN disposal_batches b ON b.id=x.batch_id WHERE x.practice_id=? ORDER BY b.id",(pid,)).fetchall()
@@ -10753,7 +10752,7 @@ def bulk_delete_details(c, ids):
             "balance":balance["n"],"balance_cents":balance["cents"] or 0,"balance_deleted":balance_deleted,
             "foreign_refs":foreign_refs,
             "items":items,"whatsapp":whatsapp,"history":history,
-            "vouchers":vouchers,"used_voucher":used_voucher,
+            "vouchers":vouchers,
             "events":events,"urn_moves":urn_moves,"disposals":disposals,"transfers":transfers,
         })
     return details,bulk_delete_renumber_plan(c,practices)
@@ -23334,10 +23333,9 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             if d["items"]:removed.append(f'{d["items"]} voc{"e" if d["items"]==1 else "i"} di urne/calchi/accessori')
             if p["ddt_number"]:removed.append(f'DDT n. {p["ddt_number"]} e il suo PDF')
             if d["whatsapp"]:removed.append(f'{d["whatsapp"]} messagg{"io" if d["whatsapp"]==1 else "i"} WhatsApp')
-            if d["vouchers"]:removed.append(f'{len(d["vouchers"])} buon{"o" if len(d["vouchers"])==1 else "i"} veterinario maturat{"o" if len(d["vouchers"])==1 else "i"} da questa pratica')
             removed.append("storico della pratica")
             kept=[]
-            if d["used_voucher"]:kept.append(f'il buono veterinario usato da questa pratica torna disponibile')
+            if d["vouchers"]:kept.append(f'{len(d["vouchers"])} buon{"o" if len(d["vouchers"])==1 else "i"} veterinario collegat{"o" if len(d["vouchers"])==1 else "i"} a questa pratica, senza cambiare stato (gli usati restano usati, quelli da usare restano da usare)')
             if d["events"]:kept.append("in Calendario restano, scollegati: "+", ".join(f'{esc(e["title"])} ({esc(date_it((e["start_at"] or "")[:10]))})' for e in d["events"]))
             if d["urn_moves"]:kept.append(f'{d["urn_moves"]} moviment{"o" if d["urn_moves"]==1 else "i"} di magazzino urne (le giacenze non cambiano)')
             for b in d["disposals"]:kept.append(f'lo scarico smaltimenti {esc(date_it(b["period_from"]))} – {esc(date_it(b["period_to"]))} perde questa pratica (il totale salvato nello scarico non cambia)')
@@ -23381,24 +23379,11 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         if c.execute(f"SELECT 1 FROM balance_movements WHERE practice_id IN ({marks}) LIMIT 1",tuple(ids)).fetchone():
             raise ValueError("Movimenti di Bilanci collegati tra loro non eliminabili")
         c.execute(f"DELETE FROM balance_movement_deletions WHERE practice_id IN ({marks})",tuple(ids))
-        # Buoni veterinario: quello USATO da una pratica eliminata torna
-        # disponibile; quelli MATURATI da una pratica eliminata spariscono
-        # (o restano scollegati se una pratica non selezionata li ha usati).
-        for p in practices:
-            if p["used_voucher_id"]:
-                c.execute(f"""UPDATE veterinarian_vouchers SET status='Maturato',used_at=NULL,
-                               practice_id=CASE WHEN practice_id IN ({marks}) THEN NULL ELSE practice_id END,
-                               note=COALESCE(note,'') || ' - di nuovo disponibile: pratica di prova eliminata'
-                             WHERE id=? AND status='Usato' AND (practice_id IS NULL OR practice_id=? OR practice_id NOT IN ({marks}))""",(*ids,p["used_voucher_id"],p["id"],*ids))
-        generated=c.execute(f"""SELECT v.id FROM veterinarian_vouchers v WHERE v.practice_id IN ({marks})
-                                AND NOT EXISTS(SELECT 1 FROM practices x WHERE x.used_voucher_id=v.id AND x.id=v.practice_id)""",tuple(ids)).fetchall()
-        for v in generated:
-            used_elsewhere=c.execute(f"SELECT 1 FROM practices WHERE used_voucher_id=? AND id NOT IN ({marks}) LIMIT 1",(v["id"],*ids)).fetchone()
-            if used_elsewhere:
-                c.execute("UPDATE veterinarian_vouchers SET practice_id=NULL,note=COALESCE(note,'') || ' - pratica eliminata definitivamente' WHERE id=?",(v["id"],))
-            else:
-                c.execute("DELETE FROM veterinarian_vouchers WHERE id=?",(v["id"],))
-        c.execute(f"UPDATE veterinarian_vouchers SET practice_id=NULL WHERE practice_id IN ({marks})",tuple(ids))
+        # Buoni veterinario (richiesta esplicita dell'utente): lo stato non
+        # cambia mai, gli usati restano usati e i maturati restano da usare
+        # per il loro veterinario; perdono solo il collegamento alla pratica
+        # eliminata (obbligatorio: practice_id punta a practices).
+        c.execute(f"UPDATE veterinarian_vouchers SET practice_id=NULL,note=COALESCE(note,'') || ' - pratica di prova eliminata' WHERE practice_id IN ({marks})",tuple(ids))
         c.execute(f"DELETE FROM whatsapp_messages WHERE practice_id IN ({marks})",tuple(ids))
         c.execute(f"DELETE FROM whatsapp_inbound_messages WHERE practice_id IN ({marks})",tuple(ids))
         c.execute(f"DELETE FROM practice_history WHERE practice_id IN ({marks})",tuple(ids))

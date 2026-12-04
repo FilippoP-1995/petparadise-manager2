@@ -122,22 +122,31 @@ class BulkDeleteTests(unittest.TestCase):
         self.handler.archive(self.admin)
         self.assertIn("Eliminate definitivamente 2 pratiche. 3 altre pratiche hanno cambiato numero.", self.pages[-1])
 
-    def test_linked_calendar_event_and_used_voucher_survive(self):
+    def test_vouchers_keep_their_status_and_calendar_event_survives(self):
+        # Richiesta esplicita dell'utente: i buoni usati restano usati, quelli
+        # maturati e non usati restano da usare per il veterinario.
         stamp = app.now()
         with app.db() as conn:
             vet = conn.execute("INSERT INTO veterinarians(clinic_name,created_at,updated_at) VALUES(?,?,?)", ("Clinica", stamp, stamp)).lastrowid
-            real_voucher = conn.execute("INSERT INTO veterinarian_vouchers(veterinarian_id,practice_id,status,created_at,used_at,note) VALUES(?,?,?,?,?,?)",
-                                        (vet, self.keep_ids[0], "Usato", stamp, stamp, f"Usato per pratica {self.test_ids[0]}")).lastrowid
-            conn.execute("UPDATE practices SET used_voucher_id=? WHERE id=?", (real_voucher, self.test_ids[0]))
-            fake_voucher = conn.execute("INSERT INTO veterinarian_vouchers(veterinarian_id,practice_id,status,created_at) VALUES(?,?,?,?)",
-                                        (vet, self.test_ids[1], "Maturato", stamp)).lastrowid
+            def voucher(practice_id, status):
+                return conn.execute("INSERT INTO veterinarian_vouchers(veterinarian_id,practice_id,status,created_at,used_at) VALUES(?,?,?,?,?)",
+                                    (vet, practice_id, status, stamp, stamp if status == "Usato" else None)).lastrowid
+            used_by_test = voucher(self.keep_ids[0], "Usato")
+            conn.execute("UPDATE practices SET used_voucher_id=? WHERE id=?", (used_by_test, self.test_ids[0]))
+            used_from_test = voucher(self.test_ids[0], "Usato")
+            matured_from_test = voucher(self.test_ids[1], "Maturato")
             event = conn.execute("""INSERT INTO calendar_events(event_type,title,start_at,end_at,created_at,updated_at,linked_practice_id,created_by)
                                     VALUES(?,?,?,?,?,?,?,?)""", ("Ritiro", "Ritiro di prova", stamp, stamp, stamp, stamp, self.test_ids[0], self.admin["id"])).lastrowid
+        self.handler.form = lambda: {"practice_ids": ",".join(map(str, self.test_ids))}
+        self.handler.bulk_delete_preview_page(self.admin)
+        self.assertIn("gli usati restano usati, quelli da usare restano da usare", self.pages[-1])
         self.submit(self.test_ids)
         with app.db() as conn:
-            voucher = conn.execute("SELECT * FROM veterinarian_vouchers WHERE id=?", (real_voucher,)).fetchone()
-            self.assertEqual((voucher["status"], voucher["practice_id"], voucher["used_at"]), ("Maturato", self.keep_ids[0], None))
-            self.assertIsNone(conn.execute("SELECT 1 FROM veterinarian_vouchers WHERE id=?", (fake_voucher,)).fetchone())
+            rows = {r["id"]: r for r in conn.execute("SELECT * FROM veterinarian_vouchers WHERE veterinarian_id=?", (vet,))}
+            self.assertEqual(len(rows), 3)
+            self.assertEqual((rows[used_by_test]["status"], rows[used_by_test]["practice_id"]), ("Usato", self.keep_ids[0]))
+            self.assertEqual((rows[used_from_test]["status"], rows[used_from_test]["practice_id"]), ("Usato", None))
+            self.assertEqual((rows[matured_from_test]["status"], rows[matured_from_test]["practice_id"], rows[matured_from_test]["used_at"]), ("Maturato", None, None))
             self.assertIsNone(conn.execute("SELECT linked_practice_id FROM calendar_events WHERE id=?", (event,)).fetchone()[0])
 
     def test_wrong_confirmation_non_admin_changed_selection_or_foreign_link_delete_nothing(self):
