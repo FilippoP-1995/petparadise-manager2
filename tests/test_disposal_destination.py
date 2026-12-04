@@ -72,5 +72,68 @@ class DisposalDestinationTests(unittest.TestCase):
         self.assertIn("Deposito comunale", note)
 
 
+class DisposalSourceAndLaterDestinationTests(DisposalDestinationTests):
+    # Richiesta esplicita dell'utente (05/12/2026): sede di provenienza nel
+    # nuovo scarico (solo animali di quella sede) e luogo aggiungibile agli
+    # scarichi che non ce l'hanno, correggibile solo entro 24 ore.
+
+    def test_company_registry_and_scarico_with_company(self):
+        pass
+
+    def test_free_text_place_and_not_indicated(self):
+        pass
+
+    def empoli_practice(self):
+        with app.db() as conn:
+            stamp = app.now()
+            return conn.execute("""INSERT INTO practices(practice_number,request_origin,destination_branch,status,service_type,pickup_date,created_at,updated_at,created_by,species,estimated_weight)
+                                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""", ("SM-000009", "Veterinario", "Empoli", "Ritirato", "Cremazione collettiva", "2026-12-01", stamp, stamp, self.admin["id"], "Cane", "10")).lastrowid
+
+    def test_source_site_limits_the_animals(self):
+        empoli = self.empoli_practice()
+        self.handler.path = "/smaltimenti?dal=2026-12-01&al=2026-12-31"
+        self.handler.disposal_page(self.admin)
+        page = self.pages[-1]
+        self.assertIn('id="disposalSource"', page)
+        self.assertIn('data-branch="Empoli"', page)
+        # selezionata una pratica di Livorno con provenienza Empoli: rifiutato
+        self.post("disposal_confirm", dal="2026-12-01", al="2026-12-31", practice_ids=f"{self.pids[0]}", source_site="Empoli")
+        self.assertIn("non sono della sede di Empoli", self.pages[-1])
+        # conferma di tutto il periodo con provenienza Empoli: solo l'animale di Empoli
+        self.post("disposal_confirm", dal="2026-12-01", al="2026-12-31", source_site="Empoli")
+        with app.db() as conn:
+            linked = {r[0] for r in conn.execute("SELECT practice_id FROM disposal_batch_practices")}
+            statuses = {r[0]: r[1] for r in conn.execute("SELECT id,status FROM practices")}
+        self.assertEqual(linked, {empoli})
+        self.assertEqual(statuses[self.pids[0]], "Ritirato")
+
+    def test_destination_added_later_and_corrections_only_within_24h(self):
+        self.post("disposal_confirm", dal="2026-12-01", al="2026-12-31")
+        with app.db() as conn:
+            batch = conn.execute("SELECT * FROM disposal_batches").fetchone()
+        self.assertEqual(batch["destination_label"], "")
+        self.handler.path = f"/smaltimenti/storico/{batch['id']}"
+        self.handler.disposal_batch_detail(self.admin, batch["id"])
+        self.assertIn("Aggiungi il luogo di scarico", self.pages[-1])
+        self.post("disposal_batch_destination_save", batch["id"], destination_company_id="altro", destination_text="Ditta Rossi")
+        with app.db() as conn:
+            batch = conn.execute("SELECT * FROM disposal_batches").fetchone()
+        self.assertEqual((batch["destination_label"], batch["destination_set_by"]), ("Ditta Rossi", self.admin["id"]))
+        # correzione entro 24 ore: possibile
+        self.assertTrue(app.disposal_destination_editable(batch))
+        self.post("disposal_batch_destination_save", batch["id"], destination_company_id="altro", destination_text="Ditta Bianchi")
+        # dopo 24 ore: bloccata
+        with app.db() as conn:
+            conn.execute("UPDATE disposal_batches SET destination_set_at='2026-11-01T10:00:00'")
+            batch = conn.execute("SELECT * FROM disposal_batches").fetchone()
+        self.assertFalse(app.disposal_destination_editable(batch))
+        errors = []
+        self.handler.error_page = lambda title, message, back: errors.append(title)
+        self.post("disposal_batch_destination_save", batch["id"], destination_company_id="altro", destination_text="Altra ditta")
+        self.assertEqual(errors, ["Luogo non modificabile"])
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT destination_label FROM disposal_batches").fetchone()[0], "Ditta Bianchi")
+
+
 if __name__ == "__main__":
     unittest.main()

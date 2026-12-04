@@ -845,7 +845,7 @@ def init_db():
             if name not in existing:
                 c.execute(f"ALTER TABLE practices ADD COLUMN {name} {definition}")
         batch_existing = {row["name"] for row in c.execute("PRAGMA table_info(disposal_batches)")}
-        for name, definition in {"destination_company_id":"INTEGER REFERENCES disposal_companies(id) ON DELETE SET NULL","destination_label":"TEXT","destination_details_json":"TEXT"}.items():
+        for name, definition in {"destination_company_id":"INTEGER REFERENCES disposal_companies(id) ON DELETE SET NULL","destination_label":"TEXT","destination_details_json":"TEXT","destination_set_at":"TEXT","destination_set_by":"INTEGER REFERENCES users(id)"}.items():
             if name not in batch_existing:
                 c.execute(f"ALTER TABLE disposal_batches ADD COLUMN {name} {definition}")
         vet_existing = {row["name"] for row in c.execute("PRAGMA table_info(veterinarians)")}
@@ -1712,7 +1712,8 @@ body{background:#111827;color:#f8fafc}.icon{width:20px;height:20px;flex:0 0 20px
 .transfer-candidates{display:flex;flex-direction:column;gap:6px;max-height:360px;overflow:auto;margin-top:8px}
 .transfer-candidate{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;font-weight:500}
 .transfer-done{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.transfer-done input{width:auto}
-.disposal-destination{margin-top:12px}.disposal-company{margin:8px 18px;padding:8px 12px;border:1px solid var(--line);border-radius:12px}.disposal-company>summary{cursor:pointer;min-height:36px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.disposal-destination{margin-top:12px}
+tr.disposal-off{opacity:.35}tr.disposal-off .disposal-pick-input{visibility:hidden}.disposal-company{margin:8px 18px;padding:8px 12px;border:1px solid var(--line);border-radius:12px}.disposal-company>summary{cursor:pointer;min-height:36px;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .fatture-list>.fatture-tablebox{border:0;border-radius:0}.fatture-list>.fatture-list-note{padding:0 18px}.light-theme .collapse-toggle{background:#fff;border-color:#cbd5e1;color:#111827}
 
 .wa-list{display:flex;flex-direction:column;gap:12px;margin-bottom:22px}
@@ -4004,7 +4005,7 @@ document.addEventListener('DOMContentLoaded', setupTableTopScrollbars);
 // le pratiche spuntate vengono smaltite, dopo una conferma.
 function disposalSelectionMain(el){return el.closest('main')||document.querySelector('main');}
 function disposalUpdateSelection(main){
-  const picked=[...main.querySelectorAll('tr.disposal-pending .disposal-pick-input:checked')];
+  const picked=[...main.querySelectorAll('tr.disposal-pending:not(.disposal-off) .disposal-pick-input:checked')];
   const kg=picked.reduce(function(sum,input){return sum+(parseFloat(input.dataset.kg||'0')||0);},0);
   const count=main.querySelector('[data-disposal-count]');
   if(count)count.textContent=picked.length===1?'1 pratica selezionata':picked.length+' pratiche selezionate';
@@ -4013,12 +4014,14 @@ function disposalUpdateSelection(main){
   const submit=main.querySelector('[data-disposal-submit]');
   if(submit)submit.disabled=!picked.length;
   main.querySelectorAll('.disposal-pick-all').forEach(function(all){
-    const inputs=[...all.closest('table').querySelectorAll('tr.disposal-pending .disposal-pick-input')];
+    const inputs=[...all.closest('table').querySelectorAll('tr.disposal-pending:not(.disposal-off) .disposal-pick-input')];
     const on=inputs.filter(function(input){return input.checked;}).length;
     all.checked=!!inputs.length&&on===inputs.length;all.indeterminate=on>0&&on<inputs.length;
   });
 }
 function disposalStartSelection(button){
+  const source=document.getElementById('disposalSource');
+  if(source&&!source.value){alert('Scegli prima la sede di provenienza.');source.focus();return;}
   const main=disposalSelectionMain(button);
   main.classList.add('disposal-selecting');disposalUpdateSelection(main);
 }
@@ -4029,26 +4032,40 @@ function disposalCancelSelection(button){
   main.classList.remove('disposal-selecting');disposalUpdateSelection(main);
 }
 function disposalPickAll(all){
-  all.closest('table').querySelectorAll('tr.disposal-pending .disposal-pick-input').forEach(function(input){
+  all.closest('table').querySelectorAll('tr.disposal-pending:not(.disposal-off) .disposal-pick-input').forEach(function(input){
     input.checked=all.checked;input.closest('tr').classList.toggle('is-picked',all.checked);
   });
   disposalUpdateSelection(disposalSelectionMain(all));
 }
 // Luogo di scarico scelto nel riquadro del periodo, copiato nel form inviato.
 function disposalCopyDestination(form){
-  const company=document.getElementById('disposalDestCompany'),text=document.getElementById('disposalDestText');
+  const company=document.getElementById('disposalDestCompany'),text=document.getElementById('disposalDestText'),source=document.getElementById('disposalSource');
+  if(source&&!source.value){alert('Scegli prima la sede di provenienza.');source.focus();return false;}
   if(form.destination_company_id)form.destination_company_id.value=company?company.value:'';
   if(form.destination_text)form.destination_text.value=text?text.value:'';
+  if(form.source_site)form.source_site.value=source?source.value:'';
+  return true;
+}
+// Sede di provenienza: nella selezione si possono spuntare solo gli animali
+// di quella sede (richiesta esplicita dell'utente, 05/12/2026).
+function disposalApplySource(select){
+  const value=select?select.value:'';
+  document.querySelectorAll('tr.disposal-pending').forEach(function(row){
+    const off=!!value&&value!=='tutte'&&(row.dataset.branch||'')!==value;
+    row.classList.toggle('disposal-off',off);
+    if(off){const input=row.querySelector('.disposal-pick-input');if(input&&input.checked){input.checked=false;row.classList.remove('is-picked');}}
+  });
+  const main=document.querySelector('main.disposal-selecting');if(main&&typeof disposalUpdateSelection==='function')disposalUpdateSelection(main);
 }
 function disposalSubmitSelection(button){
   const main=disposalSelectionMain(button);
-  const ids=[...main.querySelectorAll('tr.disposal-pending .disposal-pick-input:checked')].map(function(input){return input.value;});
+  const ids=[...main.querySelectorAll('tr.disposal-pending:not(.disposal-off) .disposal-pick-input:checked')].map(function(input){return input.value;});
   if(!ids.length)return;
   const label=ids.length===1?'1 pratica':ids.length+' pratiche';
   if(!confirm('Sei sicuro? Questa azione cambierà lo stato di '+label+' in Smaltito. Le pratiche non selezionate restano da smaltire.'))return;
   const form=document.getElementById('disposalSelectionForm');
   form.querySelector('input[name="practice_ids"]').value=ids.join(',');
-  disposalCopyDestination(form);
+  if(!disposalCopyDestination(form))return;
   button.disabled=true;form.submit();
 }
 // In modalita' selezione un tocco sulla riga spunta/toglie la casella invece
@@ -4061,6 +4078,7 @@ function disposalSubmitSelection(button){
     if(!row){if(event.target.closest('tr.practice-row-link')){event.preventDefault();event.stopPropagation();}return;}
     event.stopPropagation();
     if(type==='dblclick'){event.preventDefault();return;}
+    if(row.classList.contains('disposal-off')){event.preventDefault();return;}
     const input=row.querySelector('.disposal-pick-input');
     if(event.target!==input){event.preventDefault();input.checked=!input.checked;}
     row.classList.toggle('is-picked',input.checked);
@@ -10359,6 +10377,22 @@ DISPOSAL_COMPANY_FIELDS = (
 )
 
 
+DISPOSAL_DESTINATION_EDIT_HOURS = 24
+
+
+def disposal_destination_editable(batch, current=None):
+    keys = batch.keys()
+    if not (batch["destination_label"] if "destination_label" in keys else ""):
+        return True
+    set_at = (batch["destination_set_at"] if "destination_set_at" in keys else "") or batch["confirmed_at"] or ""
+    try:
+        when = datetime.fromisoformat(str(set_at)).replace(tzinfo=None)
+    except ValueError:
+        return False
+    current = (current or rome_now()).replace(tzinfo=None)
+    return current - when <= timedelta(hours=DISPOSAL_DESTINATION_EDIT_HOURS)
+
+
 def disposal_destination_html(batch):
     """Luogo di scarico registrato nello scarico (dati copiati al momento)."""
     keys = batch.keys()
@@ -11040,6 +11074,8 @@ class App(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/trasporti/(\d+)/(aggiungi|togli|effettuato|elimina)", path)
         if match: return self.transfer_action(user, int(match.group(1)), match.group(2))
         if path == "/smaltimenti/ditte": return self.disposal_company_save(user)
+        match = re.fullmatch(r"/smaltimenti/storico/(\d+)/luogo", path)
+        if match: return self.disposal_batch_destination_save(user, int(match.group(1)))
         match = re.fullmatch(r"/smaltimenti/ditte/(\d+)/disattiva", path)
         if match: return self.disposal_company_save(user, int(match.group(1)), "disattiva")
         if path == "/api/push/subscribe": return self.push_subscribe(user)
@@ -16999,7 +17035,7 @@ class App(BaseHTTPRequestHandler):
             # casella di "Programma scarico": solo le pratiche ancora da smaltire
             pick_cell=(f'<td class="disposal-pick"><input type="checkbox" class="disposal-pick-input" value="{r["id"]}" data-kg="{weight:g}" aria-label="Seleziona {esc(r["practice_number"])}"></td>'
                        if pending else '<td class="disposal-pick"></td>')
-            return f'''<tr class="practice-row-link{' disposal-pending' if pending else ''}" {row_open_attrs(url,f'Apri pratica {r["practice_number"]}')}>{pick_cell}<td>{animal_cell}</td><td>{weight_cell}</td><td>{esc(self.disposal_contact_for(r))}</td><td>{esc(date_it(r["pickup_date"] or r["created_at"]))}</td><td><a href="{url}">{esc(r["practice_number"])}</a></td><td><span class="badge {status_class}">{status_label}</span></td></tr>'''
+            return f'''<tr class="practice-row-link{' disposal-pending' if pending else ''}" {row_open_attrs(url,f'Apri pratica {r["practice_number"]}')} data-branch="{esc(r["destination_branch"] or "")}">{pick_cell}<td>{animal_cell}</td><td>{weight_cell}</td><td>{esc(self.disposal_contact_for(r))}</td><td>{esc(date_it(r["pickup_date"] or r["created_at"]))}</td><td><a href="{url}">{esc(r["practice_number"])}</a></td><td><span class="badge {status_class}">{status_label}</span></td></tr>'''
         # Richiesta esplicita dell'utente (28/10/2026): pratiche da smaltire e
         # gia' smaltite in due blocchi separati, ognuno con i suoi riquadri per
         # sede/circuito, invece che mescolate negli stessi riquadri.
@@ -17040,11 +17076,11 @@ class App(BaseHTTPRequestHandler):
         error_html=f'<div class="flash warning">{esc(error)}</div>' if error else ''
         if total_count:
             company_opts=''.join(f'<option value="{co["id"]}">{esc(co["name"])}{" · "+esc(co["city"]) if co["city"] else ""}</option>' for co in companies)
-            destination_html=f'''<div class="disposal-destination" id="disposalDestination"><div class="fields"><div class="field"><label>Luogo di scarico</label><select id="disposalDestCompany" onchange="document.getElementById('disposalDestTextBox').hidden=this.value!=='altro'"><option value="">Non indicato</option>{company_opts}<option value="altro">Altro luogo (scrivi)…</option></select></div><div class="field" id="disposalDestTextBox" hidden><label>Luogo di scarico (testo)</label><input id="disposalDestText" maxlength="300" placeholder="Es. nome e indirizzo"></div></div><p class="sub"><a href="#dittaSmaltimento" onclick="const s=document.getElementById('dittaSmaltimento');if(s)s.classList.remove('collapsed')">Gestisci le ditte di smaltimento</a></p></div>'''
-            confirm_form=f'''<form method="post" action="/smaltimenti/conferma" onsubmit="disposalCopyDestination(this);return confirm('Sei sicuro? Questa azione cambierà lo stato di {total_count} pratiche in Smaltito')"><input type="hidden" name="dal" value="{esc(date_from)}"><input type="hidden" name="al" value="{esc(date_to)}"><input type="hidden" name="destination_company_id"><input type="hidden" name="destination_text"><button class="btn">Conferma scarico</button></form>'''
+            destination_html=f'''<div class="disposal-destination" id="disposalDestination"><div class="fields"><div class="field"><label>Sede di provenienza *</label><select id="disposalSource" onchange="disposalApplySource(this)"><option value="">Scegli la sede</option><option>Empoli</option><option>Livorno</option><option value="tutte">Tutte le sedi</option></select></div><div class="field"><label>Destinazione: luogo di scarico</label><select id="disposalDestCompany" onchange="document.getElementById('disposalDestTextBox').hidden=this.value!=='altro'"><option value="">Non indicato</option>{company_opts}<option value="altro">Altro luogo (scrivi)…</option></select></div><div class="field" id="disposalDestTextBox" hidden><label>Luogo di scarico (testo)</label><input id="disposalDestText" maxlength="300" placeholder="Es. nome e indirizzo"></div></div><p class="sub"><a href="#dittaSmaltimento" onclick="const s=document.getElementById('dittaSmaltimento');if(s)s.classList.remove('collapsed')">Gestisci le ditte di smaltimento</a></p></div>'''
+            confirm_form=f'''<form method="post" action="/smaltimenti/conferma" onsubmit="if(!disposalCopyDestination(this))return false;return confirm('Sei sicuro? Confermi lo scarico di tutte le pratiche da smaltire della sede scelta nel periodo: il loro stato diventerà Smaltito.')"><input type="hidden" name="dal" value="{esc(date_from)}"><input type="hidden" name="al" value="{esc(date_to)}"><input type="hidden" name="destination_company_id"><input type="hidden" name="destination_text"><input type="hidden" name="source_site"><button class="btn">Conferma scarico</button></form>'''
             if show_pending:
                 confirm_form+='<button type="button" class="btn ghost" onclick="disposalStartSelection(this)">Programma scarico</button>'
-                selection_html=f'''<form id="disposalSelectionForm" method="post" action="/smaltimenti/conferma" hidden><input type="hidden" name="dal" value="{esc(date_from)}"><input type="hidden" name="al" value="{esc(date_to)}"><input type="hidden" name="practice_ids" value=""><input type="hidden" name="destination_company_id"><input type="hidden" name="destination_text"></form>
+                selection_html=f'''<form id="disposalSelectionForm" method="post" action="/smaltimenti/conferma" hidden><input type="hidden" name="dal" value="{esc(date_from)}"><input type="hidden" name="al" value="{esc(date_to)}"><input type="hidden" name="practice_ids" value=""><input type="hidden" name="destination_company_id"><input type="hidden" name="destination_text"><input type="hidden" name="source_site"></form>
             <div class="disposal-select-bar" role="region" aria-label="Programma scarico"><div class="disposal-select-count"><span data-disposal-count>0 pratiche selezionate</span><small data-disposal-kg></small></div><button type="button" class="btn ghost" onclick="disposalCancelSelection(this)">Annulla</button><button type="button" class="btn" data-disposal-submit disabled onclick="disposalSubmitSelection(this)">Smaltisci selezionate</button></div>'''
         elif total_already:
             confirm_form='<p class="sub">Nessuna pratica da confermare nel periodo selezionato: quelle elencate sopra risultano già smaltite.</p>'
@@ -17066,8 +17102,17 @@ class App(BaseHTTPRequestHandler):
         # di tutto il periodo con "Conferma scarico".
         selected_raw=f.get("practice_ids")
         selected_ids={int(part) for part in str(selected_raw or "").split(",") if part.strip().isdigit()}
+        source_site=str(f.get("source_site") or "").strip()
+        if source_site and source_site not in ("Empoli","Livorno","tutte"):
+            return self.disposal_page(user,error="Sede di provenienza non valida.")
         with db() as c:
             eligible=self.disposal_eligible_practices(c,date_from,date_to)
+            if source_site in ("Empoli","Livorno"):
+                # Sede di provenienza scelta (richiesta esplicita dell'utente,
+                # 05/12/2026): solo gli animali di quella sede.
+                if selected_raw is not None and any(row["id"] in selected_ids and (row["destination_branch"] or "")!=source_site for row in eligible):
+                    return self.disposal_page(user,error=f"Alcune pratiche selezionate non sono della sede di {source_site}: nessuna modifica fatta.")
+                eligible=[row for row in eligible if (row["destination_branch"] or "")==source_site]
             if selected_raw is not None:
                 if not selected_ids:
                     return self.disposal_page(user,error="Seleziona almeno una pratica da smaltire.")
@@ -17083,24 +17128,50 @@ class App(BaseHTTPRequestHandler):
                 key=f"{branch}|{channel}"
                 breakdown[key]=breakdown.get(key,0)+1
             stamp=now()
-            company_id=None;dest_label="";dest_details={}
-            company_raw=str(f.get("destination_company_id") or "").strip()
-            if company_raw.isdigit():
-                company=c.execute("SELECT * FROM disposal_companies WHERE id=?",(int(company_raw),)).fetchone()
-                if not company:return self.disposal_page(user,error="Ditta di smaltimento non trovata.")
-                company_id=company["id"];dest_label=company["name"]
-                dest_details={key:company[key] or "" for key,_ in DISPOSAL_COMPANY_FIELDS if key!="name"}
-            elif company_raw=="altro":
-                dest_label=(f.get("destination_text") or "").strip()[:300]
-                if not dest_label:return self.disposal_page(user,error="Scrivi il luogo di scarico oppure scegli una ditta.")
-            cur=c.execute("INSERT INTO disposal_batches(period_from,period_to,confirmed_at,confirmed_by,total_count,breakdown_json,destination_company_id,destination_label,destination_details_json) VALUES(?,?,?,?,?,?,?,?,?)",
-                          (date_from,date_to,stamp,user["id"],len(eligible),json.dumps(breakdown,ensure_ascii=False),company_id,dest_label,json.dumps(dest_details,ensure_ascii=False) if dest_details else None))
+            resolved=self.disposal_resolve_destination(c,f)
+            if isinstance(resolved,str):return self.disposal_page(user,error=resolved)
+            company_id,dest_label,dest_details=resolved
+            cur=c.execute("INSERT INTO disposal_batches(period_from,period_to,confirmed_at,confirmed_by,total_count,breakdown_json,destination_company_id,destination_label,destination_details_json,destination_set_at,destination_set_by) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                          (date_from,date_to,stamp,user["id"],len(eligible),json.dumps(breakdown,ensure_ascii=False),company_id,dest_label,json.dumps(dest_details,ensure_ascii=False) if dest_details else None,stamp if dest_label else None,user["id"] if dest_label else None))
             batch_id=cur.lastrowid
             for row in eligible:
                 c.execute("INSERT INTO disposal_batch_practices(batch_id,practice_id) VALUES(?,?)",(batch_id,row["id"]))
                 c.execute("UPDATE practices SET status='Smaltito',updated_at=? WHERE id=?",(stamp,row["id"]))
                 c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,note,user_id,created_at) VALUES(?,?,?,?,?,?,?)",
                           (row["id"],"Smaltimento",row["status"],"Smaltito",f"Scarico #{batch_id} ({date_from} → {date_to})"+(f" · {dest_label}" if dest_label else ""),user["id"],stamp))
+        self.redirect(f"/smaltimenti/storico/{batch_id}")
+
+    def disposal_resolve_destination(self,c,f):
+        """(company_id, label, details) dal form, o un messaggio d'errore."""
+        company_raw=str(f.get("destination_company_id") or "").strip()
+        if company_raw.isdigit():
+            company=c.execute("SELECT * FROM disposal_companies WHERE id=?",(int(company_raw),)).fetchone()
+            if not company:return "Ditta di smaltimento non trovata."
+            return (company["id"],company["name"],{key:company[key] or "" for key,_ in DISPOSAL_COMPANY_FIELDS if key!="name"})
+        if company_raw=="altro":
+            label=(f.get("destination_text") or "").strip()[:300]
+            if not label:return "Scrivi il luogo di scarico oppure scegli una ditta."
+            return (None,label,{})
+        return (None,"",{})
+
+    def disposal_batch_destination_save(self,user,batch_id):
+        """Luogo di scarico negli scarichi gia' fatti (richiesta esplicita
+        dell'utente, 05/12/2026): si puo' AGGIUNGERE se manca (scarichi fatti
+        prima che il campo esistesse) e CORREGGERE solo entro 24 ore da quando
+        e' stato registrato; resta chi e quando."""
+        f=self.form();stamp=now()
+        with db() as c:
+            batch=c.execute("SELECT * FROM disposal_batches WHERE id=?",(batch_id,)).fetchone()
+            if not batch:return self.send_error(404)
+            if not disposal_destination_editable(batch):
+                return self.error_page("Luogo non modificabile","Il luogo di scarico registrato si può correggere solo entro 24 ore. Uno scarico già confermato mantiene la sua destinazione.",f"/smaltimenti/storico/{batch_id}")
+            resolved=self.disposal_resolve_destination(c,f)
+            if isinstance(resolved,str):return self.error_page("Luogo non valido",resolved,f"/smaltimenti/storico/{batch_id}")
+            company_id,label,details=resolved
+            if not label:return self.error_page("Luogo non valido","Scegli una ditta o scrivi il luogo di scarico.",f"/smaltimenti/storico/{batch_id}")
+            c.execute("UPDATE disposal_batches SET destination_company_id=?,destination_label=?,destination_details_json=?,destination_set_at=?,destination_set_by=? WHERE id=?",
+                      (company_id,label,json.dumps(details,ensure_ascii=False) if details else None,stamp,user["id"],batch_id))
+            print(f"[DISPOSAL_DESTINATION] scarico={batch_id} luogo={label!r} prima={batch['destination_label']!r} da={user['id']}",flush=True)
         self.redirect(f"/smaltimenti/storico/{batch_id}")
 
     def disposal_companies_section(self,companies):
@@ -17135,6 +17206,8 @@ class App(BaseHTTPRequestHandler):
             if not batch:return self.send_error(404)
             practices=c.execute("""SELECT p.* FROM disposal_batch_practices dbp JOIN practices p ON p.id=dbp.practice_id
                                    WHERE dbp.batch_id=? ORDER BY p.destination_branch,p.pickup_date""",(batch_id,)).fetchall()
+            companies=c.execute("SELECT * FROM disposal_companies WHERE active=1 ORDER BY name").fetchall()
+            setter=c.execute("SELECT display_name FROM users WHERE id=?",(batch["destination_set_by"],)).fetchone() if batch["destination_set_by"] else None
         try:
             breakdown=json.loads(batch["breakdown_json"] or "{}")
         except (ValueError,TypeError):
@@ -17160,7 +17233,13 @@ class App(BaseHTTPRequestHandler):
         if practices:
             row_parts.append(f'<tr class="disposal-grand-total"><td colspan="2"><b>Totale generale</b></td><td><b>{kg_it(grand_kg)}</b></td><td colspan="3"></td></tr>')
         rows_html=''.join(row_parts) or '<tr><td colspan="6" class="sub">Nessuna pratica collegata.</td></tr>'
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Scarico del {esc(date_it(batch["confirmed_at"]))}</h1><p class="sub">Periodo {esc(date_it(batch["period_from"]))} → {esc(date_it(batch["period_to"]))} · confermato da {esc(batch["display_name"] or "-")}</p></div><a class="btn ghost" href="{esc(back_url)}">Torna a Smaltimenti</a></div><section class="section"><h2>Riepilogo</h2><div class="kvs">{breakdown_html}<div class="kv"><small>Totale generale</small><b>{batch["total_count"]}</b></div><div class="kv"><small>Luogo di scarico</small><span>{disposal_destination_html(batch)}</span></div></div></section><section class="tablebox disposal-tablebox"><table><thead><tr><th>Sede</th><th>Animale</th><th>Peso</th><th>Proprietario/Veterinario</th><th>Data recupero</th><th>Pratica</th></tr></thead><tbody>{rows_html}</tbody></table></section></main>'''
+        destination_meta=(f'<small>Registrato il {esc(date_it(str(batch["destination_set_at"])[:10]))} alle {esc(str(batch["destination_set_at"])[11:16])}{" da "+esc(setter["display_name"]) if setter else ""}</small>' if batch["destination_set_at"] and batch["destination_label"] else "")
+        destination_form=""
+        if disposal_destination_editable(batch):
+            company_opts=''.join(f'<option value="{co["id"]}"{" selected" if co["id"]==batch["destination_company_id"] else ""}>{esc(co["name"])}{" · "+esc(co["city"]) if co["city"] else ""}</option>' for co in companies)
+            title="Aggiungi il luogo di scarico" if not batch["destination_label"] else "Correggi il luogo di scarico (possibile entro 24 ore)"
+            destination_form=f'''<details class="disposal-company" style="margin-top:12px"><summary><b>{title}</b></summary><form method="post" action="/smaltimenti/storico/{batch_id}/luogo" onsubmit="return confirm('Registrare questo luogo di scarico per lo scarico?')"><div class="fields"><div class="field"><label>Luogo di scarico</label><select name="destination_company_id" onchange="this.form.querySelector('[data-dest-text]').hidden=this.value!=='altro'"><option value="">Scegli</option>{company_opts}<option value="altro">Altro luogo (scrivi)…</option></select></div><div class="field" data-dest-text hidden><label>Luogo (testo)</label><input name="destination_text" maxlength="300"></div></div><button class="btn" style="margin-top:10px">Salva luogo</button></form></details>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Scarico del {esc(date_it(batch["confirmed_at"]))}</h1><p class="sub">Periodo {esc(date_it(batch["period_from"]))} → {esc(date_it(batch["period_to"]))} · confermato da {esc(batch["display_name"] or "-")}</p></div><a class="btn ghost" href="{esc(back_url)}">Torna a Smaltimenti</a></div><section class="section"><h2>Riepilogo</h2><div class="kvs">{breakdown_html}<div class="kv"><small>Totale generale</small><b>{batch["total_count"]}</b></div><div class="kv"><small>Luogo di scarico</small><span>{disposal_destination_html(batch)}</span>{destination_meta}</div></div>{destination_form}</section><section class="tablebox disposal-tablebox"><table><thead><tr><th>Sede</th><th>Animale</th><th>Peso</th><th>Proprietario/Veterinario</th><th>Data recupero</th><th>Pratica</th></tr></thead><tbody>{rows_html}</tbody></table></section></main>'''
         self.send_html(layout("Dettaglio scarico",body,user))
 
     def payment_overview_legacy(self,user,kind):

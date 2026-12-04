@@ -2078,7 +2078,8 @@ class PetParadiseTests(unittest.TestCase):
         self.assertIn("Livorno · Circuito D", page)
         self.assertIn("Empoli · Circuito W", page)
         self.assertIn("Conferma scarico", page)
-        self.assertIn("cambierà lo stato di 4 pratiche in Smaltito", page)
+        # 05/12/2026: la conferma riguarda la sede di provenienza scelta
+        self.assertIn("Confermi lo scarico di tutte le pratiche da smaltire della sede scelta nel periodo", page)
         self.assertIn("Da confermare", page)
         self.assertIn("Già smaltita", page)
         self.assertIn("4 da confermare · 1 già smaltite", page)
