@@ -89,5 +89,28 @@ class EmptyTrashTests(unittest.TestCase):
         self.assertEqual(self.ids(), before)
 
 
+    def balance_row(self, pid, key):
+        stamp = app.now()
+        with app.db() as conn:
+            conn.execute("""INSERT INTO balance_movements(movement_uuid,practice_id,practice_number_snapshot,movement_date,category,ledger_section,movement_type,amount_cents,idempotency_key,created_at)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)""", (key, pid, key, stamp[:10], "D", "Entrata", "Incasso completo", 29000, key, stamp))
+
+    def balance_practices(self):
+        with app.db() as conn:
+            return sorted(row[0] for row in conn.execute("SELECT practice_id FROM balance_movements"))
+
+    def test_permanent_delete_and_empty_trash_remove_the_practices_from_bilanci(self):
+        # Segnalazione dell'utente (05/12/2026): le pratiche eliminate dal
+        # Cestino restavano in Bilanci e toccandole compariva un errore 404.
+        for pid in (self.active, *self.trashed):
+            self.balance_row(pid, f"k{pid}")
+        self.handler.form = lambda: {"confirm_delete": "ELIMINA DEFINITIVAMENTE"}
+        self.handler.error_page = lambda title, message, back: self.pages.append(title + " " + message)
+        self.handler.permanent_delete_practice(self.admin, self.trashed[0])
+        self.assertEqual(self.balance_practices(), sorted([self.active, self.trashed[1]]))
+        self.empty(expected=1)
+        self.assertEqual(self.balance_practices(), [self.active])
+
+
 if __name__ == "__main__":
     unittest.main()

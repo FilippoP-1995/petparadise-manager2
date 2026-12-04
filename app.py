@@ -23286,7 +23286,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         empty_html=''
         if rows and user["role"]=="admin":
             q=parse_qs(urlparse(getattr(self,"path","")).query)
-            empty_html=f'''<section class="section collapsible collapsed trash-empty"><h2>Svuota cestino</h2><p class="sub"><b>Elimina definitivamente tutte le {len(rows)} pratiche nel Cestino</b>, con i loro DDT e messaggi collegati. L'operazione <b>non si può annullare</b>: dopo non si possono più ripristinare. Attenzione: se i backup notturni non sono attivi, non resta nessuna copia.</p><form method="post" action="/cestino/svuota" onsubmit="return confirm('Eliminare definitivamente tutte le {len(rows)} pratiche nel Cestino? Non si potrà tornare indietro.')"><input type="hidden" name="expected_count" value="{len(rows)}"><div class="fields"><div class="field full"><label>Per confermare scrivi SVUOTA CESTINO</label><input name="confirm_empty" autocomplete="off" placeholder="SVUOTA CESTINO" required pattern="[Ss][Vv][Uu][Oo][Tt][Aa] [Cc][Ee][Ss][Tt][Ii][Nn][Oo]"></div></div><button class="btn danger-btn" style="margin-top:12px">Svuota cestino</button></form></section>'''
+            empty_html=f'''<section class="section collapsible collapsed trash-empty"><h2>Svuota cestino</h2><p class="sub"><b>Elimina definitivamente tutte le {len(rows)} pratiche nel Cestino</b>, con i loro DDT, messaggi e movimenti in Bilanci. L'operazione <b>non si può annullare</b>: dopo non si possono più ripristinare. Attenzione: se i backup notturni non sono attivi, non resta nessuna copia.</p><form method="post" action="/cestino/svuota" onsubmit="return confirm('Eliminare definitivamente tutte le {len(rows)} pratiche nel Cestino? Non si potrà tornare indietro.')"><input type="hidden" name="expected_count" value="{len(rows)}"><div class="fields"><div class="field full"><label>Per confermare scrivi SVUOTA CESTINO</label><input name="confirm_empty" autocomplete="off" placeholder="SVUOTA CESTINO" required pattern="[Ss][Vv][Uu][Oo][Tt][Aa] [Cc][Ee][Ss][Tt][Ii][Nn][Oo]"></div></div><button class="btn danger-btn" style="margin-top:12px">Svuota cestino</button></form></section>'''
         if rows is not None:
             done=(parse_qs(urlparse(getattr(self,"path","")).query).get("svuotato") or [""])[0]
             if done.isdigit():content=f'<div class="flash">Cestino svuotato: {int(done)} pratiche eliminate definitivamente.</div>'+content
@@ -23481,6 +23481,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             pdf_names.append(p["ddt_pdf"])
         if p["practice_number"]:
             pdf_names.append(f"DCS-BOZZA-{p['practice_number']}.pdf")
+        self.delete_practice_balance_rows(c,[pid])
         c.execute("DELETE FROM whatsapp_messages WHERE practice_id=?",(pid,))
         c.execute("DELETE FROM whatsapp_inbound_messages WHERE practice_id=?",(pid,))
         c.execute("UPDATE veterinarian_vouchers SET practice_id=NULL, note=COALESCE(note,'') || ' - pratica eliminata definitivamente' WHERE practice_id=?",(pid,))
@@ -23520,7 +23521,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
                     names=self.permanently_delete_trashed_practice(c,p)
                     c.execute("RELEASE SAVEPOINT empty_trash_item")
                     pdf_names.extend(names);deleted+=1
-                except sqlite3.Error:
+                except (sqlite3.Error,ValueError):
                     c.execute("ROLLBACK TO SAVEPOINT empty_trash_item");c.execute("RELEASE SAVEPOINT empty_trash_item")
                     print(f"[EMPTY_TRASH] pratica {p['id']} non eliminata\n{traceback.format_exc()}",flush=True)
                     failed.append(p["original_practice_number"] or p["practice_number"] or str(p["id"]))
@@ -23608,17 +23609,17 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         body=f'''<main class="wrap"><div class="titlebar"><div><h1>Elimina pratiche selezionate</h1><div class="sub">{n} pratiche selezionate. Controlla il riepilogo: per ora nessun dato è stato modificato.</div></div><a class="btn ghost" href="/archivio/pratiche">Annulla</a></div><div class="grid">{''.join(cards)}{renumber_html}{confirm_html}</div></main>'''
         self.send_html(layout("Elimina pratiche selezionate",body,user))
 
-    def bulk_delete_practices(self,c,ids,user_id,stamp):
-        """Elimina definitivamente le pratiche indicate e SOLO i dati legati a
-        loro (vedi bulk_delete_details). Va chiamata dentro una transazione:
-        se qualcosa fallisce non viene eliminato nulla. Ritorna
-        (numeri eliminati, PDF da togliere dal disco, pratiche rinumerate)."""
+    def delete_practice_balance_rows(self,c,ids):
+        """Toglie da Bilanci i movimenti (e le voci "eliminati di recente")
+        delle pratiche che stanno per essere eliminate definitivamente.
+        Usata dall'eliminazione in blocco e dal Cestino (richiesta esplicita
+        dell'utente, 05/12/2026: le pratiche eliminate dal Cestino restavano
+        in Bilanci e la card dava 404). Prima le righe collegate
+        (storni/rettifiche), poi le altre; un movimento di un'altra pratica
+        collegato a questi blocca tutto (ValueError, nessuna modifica)."""
+        ids=list(ids)
+        if not ids:return
         marks=','.join('?' for _ in ids)
-        practices=c.execute(f"SELECT * FROM practices WHERE id IN ({marks})",tuple(ids)).fetchall()
-        if len(practices)!=len(ids):raise ValueError("Alcune pratiche selezionate non esistono più")
-        renumber=bulk_delete_renumber_plan(c,practices)
-        # Bilanci: prima le righe collegate (storni/rettifiche) poi le altre;
-        # un movimento di un'altra pratica collegato a questi blocca tutto.
         if c.execute(f"""SELECT 1 FROM balance_movements o WHERE o.related_movement_id IN (SELECT id FROM balance_movements WHERE practice_id IN ({marks}))
                          AND (o.practice_id IS NULL OR o.practice_id NOT IN ({marks})) LIMIT 1""",(*ids,*ids)).fetchone():
             raise ValueError("Un movimento di Bilanci di un'altra pratica è collegato a una delle pratiche selezionate")
@@ -23629,6 +23630,17 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         if c.execute(f"SELECT 1 FROM balance_movements WHERE practice_id IN ({marks}) LIMIT 1",tuple(ids)).fetchone():
             raise ValueError("Movimenti di Bilanci collegati tra loro non eliminabili")
         c.execute(f"DELETE FROM balance_movement_deletions WHERE practice_id IN ({marks})",tuple(ids))
+
+    def bulk_delete_practices(self,c,ids,user_id,stamp):
+        """Elimina definitivamente le pratiche indicate e SOLO i dati legati a
+        loro (vedi bulk_delete_details). Va chiamata dentro una transazione:
+        se qualcosa fallisce non viene eliminato nulla. Ritorna
+        (numeri eliminati, PDF da togliere dal disco, pratiche rinumerate)."""
+        marks=','.join('?' for _ in ids)
+        practices=c.execute(f"SELECT * FROM practices WHERE id IN ({marks})",tuple(ids)).fetchall()
+        if len(practices)!=len(ids):raise ValueError("Alcune pratiche selezionate non esistono più")
+        renumber=bulk_delete_renumber_plan(c,practices)
+        self.delete_practice_balance_rows(c,ids)
         # Buoni veterinario (richiesta esplicita dell'utente): lo stato non
         # cambia mai, gli usati restano usati e i maturati restano da usare
         # per il loro veterinario; perdono solo il collegamento alla pratica
