@@ -2073,7 +2073,10 @@ class PetParadiseTests(unittest.TestCase):
         self.assertIn("PP-DISP-EM-W1", page)
         self.assertIn("PP-DISP-ALREADY", page)
         self.assertNotIn("PP-DISP-OUTSIDE", page)
-        self.assertNotIn("PP-DISP-SINGOLA", page)
+        # 05/12/2026: le singole compaiono solo nella sezione "Scarichi delle
+        # singole", mai negli scarichi delle collettive.
+        collective_part = page.split('id="scarichiSingole"')[0]
+        self.assertNotIn("PP-DISP-SINGOLA", collective_part)
         self.assertIn("Livorno · Circuito W", page)
         self.assertIn("Livorno · Circuito D", page)
         self.assertIn("Empoli · Circuito W", page)
@@ -17537,7 +17540,8 @@ class PetParadiseTests(unittest.TestCase):
         rendered = []
         self.handler.send_html = lambda html, *a: rendered.append(html)
         self.handler.trash_page(admin)
-        self.assertIn('href="/archivio">Torna all archivio</a>', rendered[-1])
+        # 05/12/2026: /archivio non esisteva (404); ora l'archivio pratiche
+        self.assertIn('href="/archivio/pratiche">Torna all\'archivio</a>', rendered[-1])
 
     def test_cremation_cycles_sort_order_migration_is_idempotent(self):
         with app.db() as conn:
