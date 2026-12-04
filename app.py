@@ -660,6 +660,32 @@ def init_db():
           batch_id INTEGER NOT NULL REFERENCES disposal_batches(id) ON DELETE CASCADE,
           practice_id INTEGER NOT NULL REFERENCES practices(id) ON DELETE CASCADE
         );
+        -- Trasporti tra sedi (richiesta esplicita dell'utente, 04/12/2026):
+        -- es. pratiche ritirate a Empoli portate a Livorno per cremazione o
+        -- smaltimento. La Sede della pratica resta invariata (scelta
+        -- dell'utente): il trasporto e' solo traccia e nota.
+        CREATE TABLE IF NOT EXISTS site_transfers (
+          id INTEGER PRIMARY KEY,
+          from_site TEXT NOT NULL,
+          to_site TEXT NOT NULL,
+          transfer_type TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'Aperto',
+          notes TEXT,
+          created_at TEXT NOT NULL,
+          created_by INTEGER REFERENCES users(id),
+          completed_date TEXT,
+          completed_at TEXT,
+          completed_by INTEGER REFERENCES users(id)
+        );
+        CREATE TABLE IF NOT EXISTS site_transfer_practices (
+          id INTEGER PRIMARY KEY,
+          transfer_id INTEGER NOT NULL REFERENCES site_transfers(id) ON DELETE CASCADE,
+          practice_id INTEGER NOT NULL REFERENCES practices(id) ON DELETE CASCADE,
+          added_at TEXT NOT NULL,
+          added_by INTEGER REFERENCES users(id),
+          UNIQUE(transfer_id,practice_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_site_transfer_practices_practice ON site_transfer_practices(practice_id);
         INSERT OR IGNORE INTO settings(key,value) VALUES('next_practice_number','1');
         INSERT OR IGNORE INTO settings(key,value) VALUES('next_cr_number','1');
         INSERT OR IGNORE INTO settings(key,value) VALUES('next_sm_number','1');
@@ -1665,6 +1691,12 @@ body{background:#111827;color:#f8fafc}.icon{width:20px;height:20px;flex:0 0 20px
 @media(max-width:620px){.brand-copy{display:none}.dashboard-states,.dashboard-payments{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.dash-stat-card{min-height:78px;padding:11px 12px;gap:4px;border-left-width:2px}.dash-stat-icon{width:26px;height:26px;flex:0 0 26px;border-radius:8px}.dash-stat-icon .icon{width:13px;height:13px}.dash-stat-title{font-size:11px}.dash-stat-value{font-size:19px}.dash-stat-desc{font-size:10px}.dash-stat-chevron{right:10px;top:10px;font-size:15px}.dashboard-panel{padding:15px;min-height:0}.welcome h1{font-size:24px}.activity-item{grid-template-columns:38px minmax(0,1fr)}.activity-item time{display:none}}
 
 .section-collapse-head{display:flex;align-items:center;justify-content:space-between;gap:14px;margin-bottom:12px}.section-collapse-head h2{margin:0}.collapse-toggle{display:grid;place-items:center;width:32px;height:32px;padding:0;border:1px solid #334155;border-radius:9px;background:#172033;color:#e7ecf3;font-size:18px;font-weight:700;line-height:1;cursor:pointer}.collapse-toggle:hover{border-color:#ef405f;color:#fff}.collapsible-body[hidden]{display:none}
+.transfer-list{margin:0 18px 10px;padding-left:18px}.transfer-list li{margin:6px 0}.transfer-list form{margin-left:6px}
+.transfer-add,.transfer-new{margin:8px 18px 16px}.transfer-new>summary{cursor:pointer;font-weight:700;min-height:36px;display:flex;align-items:center}
+.transfer-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:0 18px 10px}
+.transfer-candidates{display:flex;flex-direction:column;gap:6px;max-height:360px;overflow:auto;margin-top:8px}
+.transfer-candidate{display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--line);border-radius:10px;font-weight:500}
+.transfer-done{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.transfer-done input{width:auto}
 .fatture-list>.fatture-tablebox{border:0;border-radius:0}.fatture-list>.fatture-list-note{padding:0 18px}.light-theme .collapse-toggle{background:#fff;border-color:#cbd5e1;color:#111827}
 
 .wa-list{display:flex;flex-direction:column;gap:12px;margin-bottom:22px}
@@ -10286,6 +10318,19 @@ def dashboard_payment_row_owner(row):
     return " ".join(x for x in (row["owner_first_name"],row["owner_last_name"]) if x).strip() or (row["owner_company"] or "")
 
 
+TRANSFER_SITES = ("Empoli", "Livorno")
+TRANSFER_TYPES = ("Singole", "Collettive")
+TRANSFER_CANDIDATE_EXCLUDED_STATES = ("Da ritirare", "Consegnato", "Smaltito")
+
+
+def practice_transfer_type(practice):
+    return "Collettive" if (practice["service_type"] or "") == "Cremazione collettiva" else "Singole"
+
+
+def transfer_label(t):
+    return f'{t["from_site"]} → {t["to_site"]} · {t["transfer_type"]}'
+
+
 def practice_status_class(status):
     return {"Da ritirare":"practice-status-purple","Ritirato":"practice-status-yellow","In programma":"practice-status-red","Cremato":"practice-status-blue","Da consegnare":"practice-status-yellow","Consegnato":"practice-status-green"}.get(status,"")
 
@@ -10310,7 +10355,7 @@ def collapse_advanced_search(body):
 
 SIDEBAR_LINKS=[
     ("/","home","Dashboard"),("/calendario","calendar","Calendario"),("/bilanci","chart","Bilanci"),("/programma-cremazioni","paw","Programma Cremazioni"),("/notifiche","bell","Notifiche"),("/pratiche","archive","Archivio"),
-    ("/catalogo-urne","archive","Catalogo Urne"),("/smaltimenti","archive","Smaltimenti"),("/conversazioni-whatsapp","message","Conversazioni WhatsApp"),("/turni","clock","Orari"),("/veterinari","stethoscope","Veterinari"),("/richieste-portale","message","Portale veterinari"),
+    ("/catalogo-urne","archive","Catalogo Urne"),("/smaltimenti","archive","Smaltimenti"),("/trasporti","truck","Trasporti"),("/conversazioni-whatsapp","message","Conversazioni WhatsApp"),("/turni","clock","Orari"),("/veterinari","stethoscope","Veterinari"),("/richieste-portale","message","Portale veterinari"),
     ("/collaboratori","briefcase","Collaboratori"),
     ("/prodotti","clipboard","Prodotti"),("/ordini","receipt","Ordini"),
     ("/archivio/pratiche","clipboard","Gestionale"),("/clienti","users","Clienti"),
@@ -10796,6 +10841,7 @@ class App(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/calendario/(\d+)",path)
         if match: return self.calendar_event_detail(user,int(match.group(1)))
         if path == "/smaltimenti": return self.disposal_page(user)
+        if path == "/trasporti": return self.transfers_page(user)
         match = re.fullmatch(r"/smaltimenti/storico/(\d+)",path)
         if match: return self.disposal_batch_detail(user,int(match.group(1)))
         if path == "/programma-cremazioni": return self.cremation_schedule(user)
@@ -10945,6 +10991,9 @@ class App(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/calendario/(\d+)/commenti/(\d+)/(modifica|elimina)",path)
         if match: return self.calendar_comment_action(user,int(match.group(1)),int(match.group(2)),match.group(3))
         if path == "/smaltimenti/conferma": return self.disposal_confirm(user)
+        if path == "/trasporti/nuovo": return self.transfer_create(user)
+        match = re.fullmatch(r"/trasporti/(\d+)/(aggiungi|togli|effettuato|elimina)", path)
+        if match: return self.transfer_action(user, int(match.group(1)), match.group(2))
         if path == "/api/push/subscribe": return self.push_subscribe(user)
         if path == "/api/push/unsubscribe": return self.push_unsubscribe(user)
         if path == "/api/push/test": return self.push_test(user)
@@ -16713,6 +16762,156 @@ class App(BaseHTTPRequestHandler):
                             AND date(COALESCE(NULLIF(pickup_date,''),created_at)) BETWEEN date(?) AND date(?)
                             ORDER BY destination_branch,date(COALESCE(NULLIF(pickup_date,''),created_at))""",(date_from,date_to)).fetchall()
 
+    # --- Trasporti tra sedi (richiesta esplicita dell'utente, 04/12/2026) ---
+    def transfer_add_practice(self,c,transfer,practice,user_id,stamp):
+        """Mette una pratica in un trasporto aperto. Ritorna un messaggio di
+        errore o "" se tutto ok."""
+        if transfer["status"]!="Aperto":return "Il trasporto è già stato effettuato."
+        if practice["deleted_at"]:return "La pratica è nel Cestino."
+        if practice_transfer_type(practice)!=transfer["transfer_type"]:
+            return f'La pratica {practice["practice_number"]} è {practice_transfer_type(practice).lower()[:-1]}a: non può entrare in un trasporto di {transfer["transfer_type"].lower()}.'
+        other=c.execute("""SELECT t.* FROM site_transfer_practices tp JOIN site_transfers t ON t.id=tp.transfer_id
+                           WHERE tp.practice_id=? AND t.status='Aperto' AND t.id<>?""",(practice["id"],transfer["id"])).fetchone()
+        if other:return f'La pratica {practice["practice_number"]} è già in un altro trasporto aperto ({transfer_label(other)}).'
+        if c.execute("SELECT 1 FROM site_transfer_practices WHERE transfer_id=? AND practice_id=?",(transfer["id"],practice["id"])).fetchone():return ""
+        c.execute("INSERT INTO site_transfer_practices(transfer_id,practice_id,added_at,added_by) VALUES(?,?,?,?)",(transfer["id"],practice["id"],stamp,user_id))
+        c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,user_id,created_at) VALUES(?,?,?,?,?,?)",
+                  (practice["id"],"Trasporto","",f'Aggiunta al trasporto {transfer_label(transfer)}',user_id,stamp))
+        return ""
+
+    def transfer_create(self,user):
+        f=self.form();stamp=now()
+        back=safe_return_path(f.get("return_to"),"/trasporti")
+        from_site=f.get("from_site","");to_site=f.get("to_site","");kind=f.get("transfer_type","")
+        if from_site not in TRANSFER_SITES or to_site not in TRANSFER_SITES or from_site==to_site:
+            return self.error_page("Trasporto non valido","Scegli due sedi diverse per provenienza e destinazione.",back)
+        if kind not in TRANSFER_TYPES:return self.error_page("Trasporto non valido","Scegli se il trasporto è di singole o di collettive.",back)
+        with db() as c:
+            practice=None
+            if str(f.get("practice_id","")).isdigit():
+                practice=c.execute("SELECT * FROM practices WHERE id=?",(int(f["practice_id"]),)).fetchone()
+                if not practice:return self.send_error(404)
+            tid=c.execute("INSERT INTO site_transfers(from_site,to_site,transfer_type,status,notes,created_at,created_by) VALUES(?,?,?,'Aperto',?,?,?)",
+                          (from_site,to_site,kind,(f.get("notes") or "").strip()[:500],stamp,user["id"])).lastrowid
+            if practice:
+                transfer=c.execute("SELECT * FROM site_transfers WHERE id=?",(tid,)).fetchone()
+                error=self.transfer_add_practice(c,transfer,practice,user["id"],stamp)
+                if error:
+                    c.execute("DELETE FROM site_transfers WHERE id=?",(tid,))
+                    return self.error_page("Trasporto non creato",error,back)
+        self.redirect(back if practice else f"/trasporti#trasporto-{tid}")
+
+    def transfer_action(self,user,tid,action):
+        f=self.form();stamp=now()
+        back=safe_return_path(f.get("return_to"),f"/trasporti#trasporto-{tid}")
+        with db() as c:
+            transfer=c.execute("SELECT * FROM site_transfers WHERE id=?",(tid,)).fetchone()
+            if not transfer:return self.send_error(404)
+            if action=="aggiungi":
+                ids=[int(x) for x in (f.get("practice_ids") or f.get("practice_id") or "").split(",") if x.strip().isdigit()]
+                errors=[]
+                for pid in ids:
+                    practice=c.execute("SELECT * FROM practices WHERE id=?",(pid,)).fetchone()
+                    if not practice:continue
+                    error=self.transfer_add_practice(c,transfer,practice,user["id"],stamp)
+                    if error:errors.append(error)
+                if errors:return self.error_page("Alcune pratiche non sono state aggiunte"," ".join(errors),back)
+            elif action=="togli":
+                if transfer["status"]!="Aperto":return self.error_page("Trasporto effettuato","Un trasporto già effettuato non si modifica.",back)
+                pid=int(f.get("practice_id")) if str(f.get("practice_id","")).isdigit() else 0
+                if c.execute("DELETE FROM site_transfer_practices WHERE transfer_id=? AND practice_id=?",(tid,pid)).rowcount:
+                    c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,user_id,created_at) VALUES(?,?,?,?,?,?)",
+                              (pid,"Trasporto",f'Nel trasporto {transfer_label(transfer)}',"Tolta dal trasporto",user["id"],stamp))
+            elif action=="effettuato":
+                if transfer["status"]!="Aperto":return self.redirect(back)
+                day=f.get("completed_date","")
+                try:date.fromisoformat(day)
+                except ValueError:return self.error_page("Data non valida","Indica la data del trasporto.",back)
+                practices=c.execute("SELECT practice_id FROM site_transfer_practices WHERE transfer_id=?",(tid,)).fetchall()
+                if not practices:return self.error_page("Trasporto vuoto","Aggiungi almeno una pratica prima di segnarlo effettuato.",back)
+                c.execute("UPDATE site_transfers SET status='Effettuato',completed_date=?,completed_at=?,completed_by=? WHERE id=?",(day,stamp,user["id"],tid))
+                for row in practices:
+                    c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,user_id,created_at) VALUES(?,?,?,?,?,?)",
+                              (row["practice_id"],"Trasporto","",f'Trasportata da {transfer["from_site"]} a {transfer["to_site"]} il {date_it(day)}',user["id"],stamp))
+            elif action=="elimina":
+                if transfer["status"]!="Aperto":return self.error_page("Trasporto effettuato","Un trasporto già effettuato non si elimina.",back)
+                for row in c.execute("SELECT practice_id FROM site_transfer_practices WHERE transfer_id=?",(tid,)).fetchall():
+                    c.execute("INSERT INTO practice_history(practice_id,event_type,old_value,new_value,user_id,created_at) VALUES(?,?,?,?,?,?)",
+                              (row["practice_id"],"Trasporto",f'Nel trasporto {transfer_label(transfer)}',"Trasporto eliminato",user["id"],stamp))
+                c.execute("DELETE FROM site_transfers WHERE id=?",(tid,))
+                back="/trasporti"
+        self.redirect(back)
+
+    def transfer_new_form(self,practice=None,return_to="/trasporti"):
+        default_from=(practice["destination_branch"] if practice and practice["destination_branch"] in TRANSFER_SITES else "Empoli")
+        default_to=next(site for site in TRANSFER_SITES if site!=default_from)
+        site_opts=lambda chosen:''.join(f'<option {"selected" if site==chosen else ""}>{site}</option>' for site in TRANSFER_SITES)
+        if practice:
+            kind=practice_transfer_type(practice)
+            type_html=f'<input type="hidden" name="transfer_type" value="{kind}"><input type="hidden" name="practice_id" value="{practice["id"]}"><div class="field"><label>Tipo</label><input value="{kind} (dalla pratica)" disabled></div>'
+        else:
+            type_html='<div class="field"><label>Tipo</label><select name="transfer_type" required><option value="">Scegli</option>'+''.join(f'<option>{t}</option>' for t in TRANSFER_TYPES)+'</select></div>'
+        return f'''<form method="post" action="/trasporti/nuovo"><input type="hidden" name="return_to" value="{esc(return_to)}"><div class="fields"><div class="field"><label>Da (provenienza)</label><select name="from_site">{site_opts(default_from)}</select></div><div class="field"><label>A (destinazione)</label><select name="to_site">{site_opts(default_to)}</select></div>{type_html}<div class="field"><label>Note</label><input name="notes" maxlength="500" placeholder="Facoltative"></div></div><button class="btn" style="margin-top:12px">{"Crea trasporto con questa pratica" if practice else "Crea trasporto"}</button></form>'''
+
+    def practice_transfer_section(self,c,practice):
+        pid=practice["id"];back=f"/pratiche/{pid}"
+        rows=c.execute("""SELECT t.* FROM site_transfer_practices tp JOIN site_transfers t ON t.id=tp.transfer_id
+                          WHERE tp.practice_id=? ORDER BY t.id DESC""",(pid,)).fetchall()
+        items=[]
+        in_open=False
+        for t in rows:
+            if t["status"]=="Aperto":
+                in_open=True
+                items.append(f'''<li><b>{esc(transfer_label(t))}</b> · in preparazione · <a href="/trasporti#trasporto-{t["id"]}">apri</a> <form method="post" action="/trasporti/{t["id"]}/togli" style="display:inline" onsubmit="return confirm('Togliere la pratica da questo trasporto?')"><input type="hidden" name="practice_id" value="{pid}"><input type="hidden" name="return_to" value="{back}"><button class="btn ghost" type="submit">Togli</button></form></li>''')
+            else:
+                items.append(f'<li><b>Trasportata da {esc(t["from_site"])} a {esc(t["to_site"])} il {esc(date_it(t["completed_date"]))}</b> · {esc(t["transfer_type"])} · <a href="/trasporti#trasporto-{t["id"]}">apri</a></li>')
+        content=f'<ul class="transfer-list">{"".join(items)}</ul>' if items else '<p class="sub">Nessun trasporto per questa pratica.</p>'
+        if not in_open and not practice["deleted_at"]:
+            kind=practice_transfer_type(practice)
+            open_rows=c.execute("SELECT * FROM site_transfers WHERE status='Aperto' AND transfer_type=? ORDER BY id DESC",(kind,)).fetchall()
+            if open_rows:
+                opts=''.join(f'<option value="{t["id"]}">{esc(transfer_label(t))} · creato il {esc(date_it(t["created_at"][:10]))}</option>' for t in open_rows)
+                content+=f'''<form method="post" onsubmit="this.action='/trasporti/'+this.transfer.value+'/aggiungi'" class="transfer-add"><input type="hidden" name="practice_id" value="{pid}"><input type="hidden" name="return_to" value="{back}"><div class="fields"><div class="field full"><label>Aggiungi a un trasporto aperto</label><select name="transfer">{opts}</select></div></div><button class="btn" style="margin-top:10px">Aggiungi al trasporto</button></form>'''
+            content+=f'<details class="transfer-new"><summary>Nuovo trasporto</summary>{self.transfer_new_form(practice,back)}</details>'
+        return f'<div class="section collapsible"><h2>Trasporto tra sedi</h2>{content}</div>'
+
+    def transfers_page(self,user):
+        with db() as c:
+            transfers=c.execute("SELECT * FROM site_transfers ORDER BY CASE WHEN status='Aperto' THEN 0 ELSE 1 END, COALESCE(completed_date,created_at) DESC, id DESC LIMIT 200").fetchall()
+            members={}
+            for row in c.execute("""SELECT tp.transfer_id,p.* FROM site_transfer_practices tp JOIN practices p ON p.id=tp.practice_id ORDER BY p.practice_number"""):
+                members.setdefault(row["transfer_id"],[]).append(row)
+            busy={row[0] for row in c.execute("SELECT tp.practice_id FROM site_transfer_practices tp JOIN site_transfers t ON t.id=tp.transfer_id WHERE t.status='Aperto'")}
+            done={row[0] for row in c.execute("SELECT tp.practice_id FROM site_transfer_practices tp JOIN site_transfers t ON t.id=tp.transfer_id WHERE t.status='Effettuato'")}
+            marks=",".join("?" for _ in TRANSFER_CANDIDATE_EXCLUDED_STATES)
+            candidates=c.execute(f"""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND status NOT IN ({marks})
+                                     ORDER BY COALESCE(NULLIF(pickup_date,''),created_at) DESC,id DESC""",TRANSFER_CANDIDATE_EXCLUDED_STATES).fetchall()
+        today=rome_now().date().isoformat()
+        def practice_row(p,t):
+            remove=(f'''<form method="post" action="/trasporti/{t["id"]}/togli" onsubmit="return confirm('Togliere la pratica da questo trasporto?')"><input type="hidden" name="practice_id" value="{p["id"]}"><button class="btn ghost" type="submit">Togli</button></form>''' if t["status"]=="Aperto" else "")
+            weight=f' · {esc(p["estimated_weight"])} kg' if "estimated_weight" in p.keys() and p["estimated_weight"] else ""
+            return f'<tr><td><a href="/pratiche/{p["id"]}"><b>{esc(p["practice_number"])}</b></a></td><td>{esc(p["animal_name"] or "-")}</td><td>{esc(p["species"] or "")}{weight}</td><td>{esc(p["destination_branch"] or "-")}</td><td>{esc(p["status"] or "")}</td><td>{remove}</td></tr>'
+        cards=[]
+        for t in transfers:
+            rows=members.get(t["id"],[])
+            table=f'<div class="tablebox fatture-tablebox"><table><thead><tr><th>Pratica</th><th>Animale</th><th>Specie</th><th>Sede</th><th>Stato</th><th></th></tr></thead><tbody>{"".join(practice_row(p,t) for p in rows) or "<tr><td colspan=6 class=sub>Nessuna pratica.</td></tr>"}</tbody></table></div>'
+            if t["status"]=="Aperto":
+                pool=[p for p in candidates if p["id"] not in busy and p["id"] not in done and (p["destination_branch"] or "")==t["from_site"] and practice_transfer_type(p)==t["transfer_type"]]
+                add_html=""
+                if pool:
+                    checks=''.join(f'<label class="transfer-candidate"><input type="checkbox" value="{p["id"]}" data-transfer-pick> <b>{esc(p["practice_number"])}</b> {esc(p["animal_name"] or "")} <small>{esc(p["species"] or "")} · {esc(p["status"] or "")} · {esc(date_it(p["pickup_date"] or p["created_at"][:10]))}</small></label>' for p in pool)
+                    add_html=f'''<details class="transfer-new"><summary>Aggiungi pratiche ({len(pool)} di {esc(t["from_site"])} non ancora trasportate)</summary><form method="post" action="/trasporti/{t["id"]}/aggiungi" onsubmit="this.practice_ids.value=[...this.querySelectorAll('[data-transfer-pick]:checked')].map(x=>x.value).join(',');if(!this.practice_ids.value){{alert('Seleziona almeno una pratica');return false}}"><input type="hidden" name="practice_ids"><div class="transfer-candidates">{checks}</div><button class="btn" style="margin-top:10px">Aggiungi selezionate</button></form></details>'''
+                actions=f'''<div class="actions" style="margin-top:12px"><form method="post" action="/trasporti/{t["id"]}/effettuato" onsubmit="return confirm('Segnare il trasporto come effettuato?')" class="transfer-done"><label>Data trasporto <input type="date" name="completed_date" value="{today}" required></label><button class="btn" type="submit">Segna effettuato</button></form><form method="post" action="/trasporti/{t["id"]}/elimina" onsubmit="return confirm('Eliminare questo trasporto? Le pratiche restano come sono.')"><button class="btn ghost" type="submit">Elimina trasporto</button></form></div>'''
+                status=f'<span class="badge tag-yellow">IN PREPARAZIONE</span>'
+            else:
+                add_html="";actions=""
+                status=f'<span class="badge tag-green">EFFETTUATO IL {esc(date_it(t["completed_date"]))}</span>'
+            notes=f'<p class="sub">{esc(t["notes"])}</p>' if t["notes"] else ''
+            collapsed="" if t["status"]=="Aperto" else " collapsed"
+            cards.append(f'<section class="section collapsible{collapsed}" id="trasporto-{t["id"]}"><h2>{esc(transfer_label(t))} · {len(rows)} pratich{"a" if len(rows)==1 else "e"}</h2><div class="transfer-head">{status}<small class="sub">Creato il {esc(date_it(t["created_at"][:10]))}</small></div>{notes}{table}{add_html}{actions}</section>')
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Trasporti tra sedi</h1><div class="sub">Pratiche portate da una sede all'altra (es. ritiri di Empoli portati a Livorno per cremazione o smaltimento). La Sede della pratica non cambia.</div></div></div><section class="section collapsible collapsed"><h2>Nuovo trasporto</h2>{self.transfer_new_form()}</section>{"".join(cards) or '<section class="section empty-state">Nessun trasporto. Crealo qui sopra o dal riepilogo di una pratica.</section>'}</main>'''
+        self.send_html(layout("Trasporti",body,user))
+
     def disposal_page(self,user,error=""):
         q=parse_qs(urlparse(self.path).query)
         collapsed_sections=set(parse_preference_list(load_preferences(user["id"]).get("smaltimenti_collapsed_sections","")))
@@ -21387,6 +21586,8 @@ class App(BaseHTTPRequestHandler):
             draft_filename = safe_pdf_filename((p["animal_name"] or p["practice_number"]) + "_BOZZA", "bozza")
             pdf_block = f'<div class="actions"><a class="btn ghost" href="/pratiche/{pid}">Salva pratica</a><a class="btn ghost" href="/pratiche/{pid}/ddt-bozza.pdf">Apri bozza PDF</a><a class="btn ghost" href="/pratiche/{pid}/ddt-bozza-download.pdf">Salva bozza sul dispositivo</a>{final_action}</div><p class="sub">La pratica resta salvata in archivio. Il DDT numerato puo essere generato anche in un secondo momento, per esempio alla fine della pratica.</p>'
         created_animation=created_celebration_html('ppm_practice_created')
+        with db() as c:
+            transfer_section=self.practice_transfer_section(c,p)
         body=f"""{created_animation}
         <main class="wrap">
           <div class="titlebar"><div><h1>{esc(p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← Torna alla pagina precedente</a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
@@ -21395,6 +21596,7 @@ class App(BaseHTTPRequestHandler):
             <div class="grid">
               <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div><div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div><div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div></div></div>
               <div class="section"><h2>Note</h2><p>{esc(p['notes']) or '<span class="sub">Nessuna nota.</span>'}</p></div>
+              {transfer_section}
               {economic_block}
               {movement_invoice_section}
               <div class="section"><h2>Firma proprietario</h2><p class="sub">{'Firma salvata.' if p['signature_data'] else 'Firma non ancora salvata.'}</p><a class="btn ghost" href="/pratiche/{pid}/firma">Apri firma</a></div>
