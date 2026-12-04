@@ -61,6 +61,14 @@ class EmptyTrashTests(unittest.TestCase):
         self.handler.trash_page(operator)
         self.assertNotIn('action="/cestino/svuota"', self.pages[-1])
 
+    def test_back_link_goes_to_the_practices_archive(self):
+        # Segnalazione dell'utente (05/12/2026): "Torna all'archivio" dal
+        # Cestino portava a /archivio, che non esisteva (404).
+        self.handler.trash_page(self.admin)
+        self.assertIn('href="/archivio/pratiche">Torna all\'archivio</a>', self.pages[-1])
+        self.assertNotIn('href="/archivio">', self.pages[-1])
+        self.assertIn('if path == "/archivio": return self.redirect("/archivio/pratiche")', open(app.__file__, encoding="utf-8").read())
+
     def test_empties_the_trash_and_leaves_active_practices_alone(self):
         self.empty(expected=2)
         self.assertEqual(self.redirects[-1], "/cestino?svuotato=2")
