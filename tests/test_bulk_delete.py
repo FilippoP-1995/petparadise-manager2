@@ -97,6 +97,8 @@ class BulkDeleteTests(unittest.TestCase):
         self.assertIn("CR-000005 → CR-000003", page)
         self.assertIn("CR-000006 → CR-000004", page)
         self.assertIn('action="/pratiche/elimina-blocco"', page)
+        # ogni pratica e' un pannello richiudibile che parte chiuso
+        self.assertEqual(page.count('class="section collapsible collapsed bulk-delete-card"'), 2)
         self.assertEqual(self.numbers(), before)
         self.handler.bulk_delete_preview_page(self.operator)
         self.assertEqual(self.errors, [403])
@@ -192,6 +194,11 @@ class BulkDeleteTests(unittest.TestCase):
                             VALUES(?,?,?,?,?,?,?,?,?,?)""", ("x", self.keep_ids[0], stamp[:10], "D", "Entrata", "Rettifica", 500, target, "kx", stamp))
         self.submit(self.test_ids)
         self.assertIn("Eliminazione non eseguita", self.pages[-1])
+        # nel riepilogo la pratica che blocca resta aperta, le altre chiuse
+        self.handler.form = lambda: {"practice_ids": ",".join(map(str, self.test_ids))}
+        self.handler.bulk_delete_preview_page(self.admin)
+        self.assertEqual(self.pages[-1].count('class="section collapsible bulk-delete-card"'), 1)
+        self.assertEqual(self.pages[-1].count('class="section collapsible collapsed bulk-delete-card"'), 1)
         self.assertEqual(self.numbers(), before)
         self.assertEqual(self.count("balance_movements"), 4)
 

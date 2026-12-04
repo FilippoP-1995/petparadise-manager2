@@ -1565,6 +1565,7 @@ main.disposal-selecting{padding-bottom:190px}
 .disposal-select-bar{display:none;position:fixed;left:calc(12px + var(--safe-left));right:calc(12px + var(--safe-right));bottom:calc(16px + var(--safe-bottom));z-index:95;max-width:760px;margin:0 auto;padding:12px 14px;border-radius:18px;border:1px solid #ef405f66;background:#1b2636;color:#e7ecf3;box-shadow:0 14px 34px #0008;align-items:center;gap:10px;flex-wrap:wrap}
 .disposal-selecting .disposal-select-bar{display:flex}
 main:not(.archive-selecting) .archive-pick{display:none!important}
+.bulk-delete-card-sub{display:block;margin-top:3px;font-size:13px;font-weight:400;color:var(--muted)}
 .archive-pick{display:flex;align-items:center;padding:6px 4px 6px 0;cursor:pointer}
 .archive-pick input{width:24px;height:24px;margin:0;accent-color:#ef405f;cursor:pointer}
 main.archive-selecting{padding-bottom:190px}
@@ -23586,7 +23587,12 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             for t in d["transfers"]:kept.append(f'il trasporto {esc(t["from_site"])} → {esc(t["to_site"])} perde questa pratica')
             warn=f'<div class="flash warning">Non si può eliminare: un movimento di Bilanci di un\'altra pratica è collegato a un movimento di questa.</div>' if d["foreign_refs"] else ''
             state="Nel Cestino" if p["deleted_at"] else (p["status"] or "-")
-            cards.append(f'''<article class="section bulk-delete-card"><h2>{esc(d["number"])} · {esc(animal)}</h2><p class="sub">{esc(owner)} · {esc(date_it(p["pickup_date"] or p["created_at"]))} · {esc(state)} · Circuito {payment_channel(p)}</p>{warn}<p><b>Verrà eliminato:</b></p><ul>{''.join(f"<li>{x}</li>" for x in removed)}</ul>{('<p><b>Resta:</b></p><ul>'+''.join(f"<li>{x}</li>" for x in kept)+'</ul>') if kept else ''}</article>''')
+            # Pannello richiudibile che parte chiuso (richiesta esplicita
+            # dell'utente, 05/12/2026): si vede solo numero, animale e
+            # proprietario; toccando il titolo si apre il dettaglio. Resta
+            # aperto solo se la pratica blocca l'eliminazione.
+            collapsed_cls="" if d["foreign_refs"] else " collapsed"
+            cards.append(f'''<article class="section collapsible{collapsed_cls} bulk-delete-card"><h2><span>{esc(d["number"])} · {esc(animal)}<small class="bulk-delete-card-sub">{esc(owner)} · {esc(date_it(p["pickup_date"] or p["created_at"]))} · {esc(state)} · Circuito {payment_channel(p)}</small></span></h2>{warn}<p><b>Verrà eliminato:</b></p><ul>{''.join(f"<li>{x}</li>" for x in removed)}</ul>{('<p><b>Resta:</b></p><ul>'+''.join(f"<li>{x}</li>" for x in kept)+'</ul>') if kept else ''}</article>''')
         if renumber:
             examples=''.join(f'<li>{esc(old)} → {esc(new)}</li>' for _,old,new in renumber[:8])
             more=f'<li>… e altre {len(renumber)-8}</li>' if len(renumber)>8 else ''
