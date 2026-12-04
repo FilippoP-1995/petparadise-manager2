@@ -149,6 +149,32 @@ class BulkDeleteTests(unittest.TestCase):
             self.assertEqual((rows[matured_from_test]["status"], rows[matured_from_test]["practice_id"], rows[matured_from_test]["used_at"]), ("Maturato", None, None))
             self.assertIsNone(conn.execute("SELECT linked_practice_id FROM calendar_events WHERE id=?", (event,)).fetchone()[0])
 
+    def test_disposal_batch_totals_follow_the_practices_still_linked(self):
+        # Segnalazione dell'utente (05/12/2026): eliminata una pratica da uno
+        # scarico gia' creato, i kg si aggiornavano ma il totale animali no.
+        stamp = app.now()
+        with app.db() as conn:
+            conn.execute("UPDATE practices SET service_type='Cremazione collettiva',pickup_date='2026-07-15',estimated_weight='10',total_text=''")
+            conn.execute("UPDATE practices SET destination_branch='Empoli' WHERE id=?", (self.keep_ids[0],))
+        with app.db() as conn:
+            batch_id = conn.execute("""INSERT INTO disposal_batches(period_from,period_to,confirmed_at,confirmed_by,total_count,breakdown_json)
+                                       VALUES(?,?,?,?,?,?)""", ("2026-07-01", "2026-07-31", stamp, self.admin["id"], 3, '{"Empoli|W": 1, "Livorno|W": 2}')).lastrowid
+            for pid in (self.keep_ids[0], self.test_ids[0], self.keep_ids[1]):
+                conn.execute("INSERT INTO disposal_batch_practices(batch_id,practice_id) VALUES(?,?)", (batch_id, pid))
+        self.handler.path = f"/smaltimenti/storico/{batch_id}"
+        self.handler.disposal_batch_detail(self.admin, batch_id)
+        self.assertIn("<small>Totale generale</small><b>3</b>", self.pages[-1])
+        self.submit(self.test_ids)
+        self.handler.disposal_batch_detail(self.admin, batch_id)
+        page = self.pages[-1]
+        self.assertIn("<small>Totale generale</small><b>2</b>", page)
+        self.assertIn("<small>Livorno · Circuito W</small><b>1</b>", page)
+        self.assertIn("<small>Empoli · Circuito W</small><b>1</b>", page)
+        self.assertIn("<b>20 kg</b>", page)
+        self.handler.path = "/smaltimenti"
+        self.handler.disposal_page(self.admin)
+        self.assertIn("<td><b>2</b></td>", self.pages[-1])
+
     def test_wrong_confirmation_non_admin_changed_selection_or_foreign_link_delete_nothing(self):
         before = self.numbers()
         self.submit(self.test_ids, confirm="elimin")
