@@ -1542,6 +1542,12 @@ main:not(.disposal-selecting) .disposal-pick{display:none!important}
 main.disposal-selecting{padding-bottom:190px}
 .disposal-select-bar{display:none;position:fixed;left:calc(12px + var(--safe-left));right:calc(12px + var(--safe-right));bottom:calc(16px + var(--safe-bottom));z-index:95;max-width:760px;margin:0 auto;padding:12px 14px;border-radius:18px;border:1px solid #ef405f66;background:#1b2636;color:#e7ecf3;box-shadow:0 14px 34px #0008;align-items:center;gap:10px;flex-wrap:wrap}
 .disposal-selecting .disposal-select-bar{display:flex}
+main:not(.archive-selecting) .archive-pick{display:none!important}
+.archive-pick{display:flex;align-items:center;padding:6px 4px 6px 0;cursor:pointer}
+.archive-pick input{width:24px;height:24px;margin:0;accent-color:#ef405f;cursor:pointer}
+main.archive-selecting{padding-bottom:190px}
+.archive-selecting .archive-select-bar{display:flex}
+.archive-selecting tr.practice-row-link.is-picked td{background:#ef405f1f!important}
 .disposal-select-bar .disposal-select-count{flex:1 1 160px;font-weight:700}
 .disposal-select-bar .disposal-select-count small{display:block;font-weight:400;opacity:.75}
 .disposal-select-bar .btn{width:auto;min-height:44px}
@@ -4065,6 +4071,46 @@ function disposalSubmitSelection(button){
     if(event.target!==input){event.preventDefault();input.checked=!input.checked;}
     row.classList.toggle('is-picked',input.checked);
     disposalUpdateSelection(main);
+  },true);
+});
+// Archivio, eliminazione in blocco (solo admin): stessa logica di selezione
+// di Smaltimenti; il tocco sulla riga spunta la casella invece di aprire la pratica.
+function archiveSelectionMain(el){return el.closest('main')||document.querySelector('main');}
+function archiveUpdateSelection(el){
+  const main=archiveSelectionMain(el);
+  main.querySelectorAll('.archive-pick-input').forEach(function(input){const row=input.closest('tr');if(row)row.classList.toggle('is-picked',input.checked);});
+  const picked=main.querySelectorAll('.archive-pick-input:checked').length;
+  const count=main.querySelector('[data-archive-count]');
+  if(count)count.textContent=picked===1?'1 pratica selezionata':picked+' pratiche selezionate';
+  const submit=main.querySelector('[data-archive-submit]');
+  if(submit)submit.disabled=!picked;
+}
+function archiveStartSelection(button){const main=archiveSelectionMain(button);main.classList.add('archive-selecting');archiveUpdateSelection(main);}
+function archiveCancelSelection(button){
+  const main=archiveSelectionMain(button);
+  main.querySelectorAll('.archive-pick-input').forEach(function(input){input.checked=false;});
+  main.classList.remove('archive-selecting');archiveUpdateSelection(main);
+}
+function archiveSubmitSelection(button){
+  const main=archiveSelectionMain(button);
+  const ids=[...main.querySelectorAll('.archive-pick-input:checked')].map(function(input){return input.value;});
+  if(!ids.length)return;
+  const form=document.getElementById('archiveSelectionForm');
+  form.querySelector('input[name="practice_ids"]').value=ids.join(',');
+  button.disabled=true;form.submit();
+}
+['click','dblclick'].forEach(function(type){
+  document.addEventListener(type,function(event){
+    const main=event.target.closest&&event.target.closest('main.archive-selecting');
+    if(!main)return;
+    const row=event.target.closest('tr.practice-row-link');
+    if(!row)return;
+    const input=row.querySelector('.archive-pick-input');
+    if(!input)return;
+    event.stopPropagation();
+    if(type==='dblclick'){event.preventDefault();return;}
+    if(event.target!==input){event.preventDefault();input.checked=!input.checked;}
+    archiveUpdateSelection(main);
   },true);
 });
 function setupTableTouchScroll(){
@@ -10631,6 +10677,88 @@ def partner_pill_html(summary):
     return f'<a id="partnerPill" class="partner-pill{" urgent" if urgent else ""}" href="/richieste-portale">🩺 {n} da confermare{suffix}</a>'
 
 
+# Eliminazione in blocco di pratiche scelte a mano dall'Archivio (richiesta
+# esplicita dell'utente, 04/12/2026: pratiche di PROVA con dati e pagamenti
+# inventati). Scelte dell'utente: le pratiche successive vengono rinumerate
+# (come per il Cestino), i movimenti in Bilanci delle pratiche eliminate
+# vengono eliminati, il magazzino urne NON viene toccato.
+BULK_DELETE_CONFIRM_WORD = "ELIMINA"
+
+
+def parse_practice_id_list(raw):
+    ids=[]
+    for part in re.split(r"[\s,;]+",str(raw or "")):
+        if part.isdigit() and int(part)>0 and int(part) not in ids:
+            ids.append(int(part))
+    return ids
+
+
+def bulk_delete_renumber_plan(c, practices):
+    """Quali altre pratiche (attive, non selezionate) cambieranno numero dopo
+    l'eliminazione: stessa regola di shift_sequence_after_delete, applicata
+    a tutte le pratiche selezionate insieme. Ritorna [(id, vecchio, nuovo)]."""
+    removed_by_prefix={}
+    selected_ids={p["id"] for p in practices}
+    for p in practices:
+        if p["deleted_at"]:continue  # gia' rinumerate quando sono finite nel Cestino
+        parts=sequence_code_parts(p["practice_number"])
+        if parts:removed_by_prefix.setdefault(parts[0],[]).append(parts[1])
+    plan=[]
+    for prefix,removed in removed_by_prefix.items():
+        removed=sorted(removed)
+        rows=c.execute("SELECT id,practice_number FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND practice_number LIKE ? ORDER BY practice_number",(f"{prefix}-%",)).fetchall()
+        for row in rows:
+            if row["id"] in selected_ids:continue
+            current=sequence_code_parts(row["practice_number"])
+            if not current:continue
+            shift=sum(1 for value in removed if value<current[1])
+            if shift:
+                plan.append((row["id"],row["practice_number"],format_sequence_code(prefix,current[1]-shift,current[2])))
+    return plan
+
+
+def bulk_delete_details(c, ids):
+    """Riepilogo in SOLA LETTURA di tutto cio' che e' collegato a ciascuna
+    pratica selezionata: cosa verra' eliminato e cosa resta (scollegato)."""
+    if not ids:return [],[]
+    marks=','.join('?' for _ in ids)
+    practices=c.execute(f"SELECT * FROM practices WHERE id IN ({marks}) ORDER BY id",tuple(ids)).fetchall()
+    found_ids=[p["id"] for p in practices]
+    details=[]
+    for p in practices:
+        pid=p["id"]
+        def one(sql,args=(pid,)):
+            return c.execute(sql,args).fetchone()
+        payments=one("SELECT COUNT(*) n, COALESCE(SUM(amount),0) total FROM payment_movements WHERE practice_id=?")
+        invoices=[r["invoice_number"] for r in c.execute("SELECT invoice_number FROM movement_invoices WHERE practice_id=? ORDER BY id",(pid,))]
+        balance=one("SELECT COUNT(*) n, COALESCE(SUM(amount_cents),0) cents FROM balance_movements WHERE practice_id=?")
+        balance_deleted=one("SELECT COUNT(*) n FROM balance_movement_deletions WHERE practice_id=?")["n"]
+        foreign_refs=c.execute(f"""SELECT COUNT(*) n FROM balance_movements o
+                                  WHERE o.related_movement_id IN (SELECT id FROM balance_movements WHERE practice_id=?)
+                                    AND (o.practice_id IS NULL OR o.practice_id NOT IN ({marks}))""",(pid,*found_ids)).fetchone()["n"]
+        items=one("SELECT COUNT(*) n FROM practice_items WHERE practice_id=?")["n"]
+        whatsapp=one("SELECT COUNT(*) n FROM whatsapp_messages WHERE practice_id=?")["n"]+one("SELECT COUNT(*) n FROM whatsapp_inbound_messages WHERE practice_id=?")["n"]
+        history=one("SELECT COUNT(*) n FROM practice_history WHERE practice_id=?")["n"]
+        vouchers=c.execute("SELECT id,status FROM veterinarian_vouchers WHERE practice_id=? AND id IS NOT ?",(pid,p["used_voucher_id"])).fetchall()
+        used_voucher=c.execute("SELECT id,status FROM veterinarian_vouchers WHERE id=?",(p["used_voucher_id"],)).fetchone() if p["used_voucher_id"] else None
+        events=c.execute("SELECT id,title,start_at FROM calendar_events WHERE linked_practice_id=? ORDER BY start_at",(pid,)).fetchall()
+        urn_moves=one("SELECT COUNT(*) n FROM urn_movements WHERE practice_id=?")["n"]
+        disposals=c.execute("SELECT b.id,b.period_from,b.period_to FROM disposal_batch_practices x JOIN disposal_batches b ON b.id=x.batch_id WHERE x.practice_id=? ORDER BY b.id",(pid,)).fetchall()
+        transfers=c.execute("SELECT t.id,t.from_site,t.to_site FROM site_transfer_practices x JOIN site_transfers t ON t.id=x.transfer_id WHERE x.practice_id=? ORDER BY t.id",(pid,)).fetchall()
+        details.append({
+            "practice":p,
+            "number":p["original_practice_number"] or p["practice_number"],
+            "payments":payments["n"],"payments_total":payments["total"] or 0,
+            "invoices":[i for i in invoices if i],"invoice_number":(p["invoice_number"] or "").strip(),
+            "balance":balance["n"],"balance_cents":balance["cents"] or 0,"balance_deleted":balance_deleted,
+            "foreign_refs":foreign_refs,
+            "items":items,"whatsapp":whatsapp,"history":history,
+            "vouchers":vouchers,"used_voucher":used_voucher,
+            "events":events,"urn_moves":urn_moves,"disposals":disposals,"transfers":transfers,
+        })
+    return details,bulk_delete_renumber_plan(c,practices)
+
+
 def layout(title, body, user=None):
     body=body.replace("<th>Veterinario</th><th>Sede</th>","<th>Veterinario</th><th>Provenienza</th><th>Sede</th>")
     body=collapse_advanced_search(body)
@@ -11180,6 +11308,8 @@ class App(BaseHTTPRequestHandler):
         match = re.fullmatch(r"/pratiche/(\d+)/elimina-definitiva", path)
         if match: return self.permanent_delete_practice(user, int(match.group(1)))
         if path == "/cestino/svuota": return self.empty_trash(user)
+        if path == "/pratiche/elimina-blocco/anteprima": return self.bulk_delete_preview_page(user)
+        if path == "/pratiche/elimina-blocco": return self.bulk_delete_submit(user)
         self.send_error(404)
 
     def login_page(self, error=""):
@@ -18552,7 +18682,7 @@ class App(BaseHTTPRequestHandler):
         ) or '<p class="sub">Nessun pagamento extra registrato.</p>'
         return f'''<section class="payment-macroarea" data-macroarea="extra"><h3>Aggiungi pagamento extra</h3><p class="sub">Crea sempre un nuovo movimento, indipendente da Acconto/Saldo.</p><form method="post" action="/pratiche/{pid}/pagamento-extra" onsubmit="event.stopPropagation()"><input type="hidden" name="return_to" value="{esc(return_to)}"><input type="hidden" name="balance_idempotency_key" value="{secrets.token_urlsafe(16)}"><div class="fields"><div class="field"><label>Circuito</label><select name="extra_circuito" onchange="ppmSyncMacroareaInvoiceSection(this)">{channel_options}</select></div><div class="field"><label>Data</label><input type="date" name="extra_data" required></div><div class="field"><label>Totale €</label><input name="extra_totale" inputmode="decimal" pattern="[0-9]+([,.][0-9]{{1,2}})?" title="Solo numeri, es. 120,00" required></div><div class="field" data-macroarea-modalita="extra"><label>Modalità</label><select name="extra_modalita">{method_options}</select></div></div><div class="payment-invoice-section" data-macroarea-invoice="extra"><div class="fields"><div class="field"><label>Importo fattura €</label><input name="extra_fattura_totale" inputmode="decimal" pattern="[0-9]+([,.][0-9]{{1,2}})?" title="Solo numeri, es. 120,00"></div><div class="field"><label>Data fattura</label><input type="date" name="extra_fattura_data"></div><div class="field full"><label>Numero fattura</label><input name="extra_fattura_numero"></div></div></div><button class="btn" style="margin-top:12px">Aggiungi pagamento extra</button></form>{rows_html}</section>'''
 
-    def practice_rows(self,rows,show_financials=False):
+    def practice_rows(self,rows,show_financials=False,selectable=False):
         rows=list(rows)
         columns=19 if show_financials else 15
         if not rows:return f'<tr><td colspan="{columns}" class="sub">Nessuna pratica presente.</td></tr>'
@@ -18581,7 +18711,10 @@ class App(BaseHTTPRequestHandler):
             else:
                 animal_meta=esc(r['species']) + ((' - '+esc(r['estimated_weight'])+' kg') if r['estimated_weight'] else '')
                 animal_copy=f'{sigla_prefix}{esc(r["animal_name"] or "Da inserire")}<br><small>{animal_meta}</small>'
-            animal_cell=f'<div class="practice-row-animal">{avatar_html}<div class="practice-row-animal-copy">{animal_copy}</div></div>'
+            # casella per l'eliminazione in blocco (Archivio, solo admin): sta
+            # nella prima colonna (fissa a sinistra), visibile solo in modalita' selezione
+            pick_html=f'<label class="archive-pick" onclick="event.stopPropagation()"><input type="checkbox" class="archive-pick-input" value="{r["id"]}" aria-label="Seleziona {esc(code)}" onchange="archiveUpdateSelection(this)"></label>' if selectable else ''
+            animal_cell=f'<div class="practice-row-animal">{pick_html}{avatar_html}<div class="practice-row-animal-copy">{animal_copy}</div></div>'
             owner_name=((r['owner_first_name'] or '')+' '+(r['owner_last_name'] or '')).strip()
             if "collaborator_name" in r.keys() and r["collaborator_name"]:
                 owner_name=r["collaborator_name"]
@@ -19048,7 +19181,7 @@ class App(BaseHTTPRequestHandler):
         blocks=[]
         archive_financial_headers='<th>Totale W</th><th>Totale D</th><th>Acconto</th><th>Rimanenza</th>'
         def month_table_html(month_items):
-            return f'''<div class="tablebox dashboard-table-scroll archive-tablebox"><table class="practice-list-table"><thead><tr><th>Animale</th><th>Età</th><th>Proprietario</th><th>Data recupero</th><th>Codice pratica</th><th>Veterinario</th><th>Sede</th><th>Etichetta</th><th>Note</th><th>Urna</th><th>Totale pagato</th><th>Fattura</th>{archive_financial_headers}<th>Stati</th><th>Azione</th></tr></thead><tbody>{self.practice_rows(month_items,True)}</tbody></table></div>'''
+            return f'''<div class="tablebox dashboard-table-scroll archive-tablebox"><table class="practice-list-table"><thead><tr><th>Animale</th><th>Età</th><th>Proprietario</th><th>Data recupero</th><th>Codice pratica</th><th>Veterinario</th><th>Sede</th><th>Etichetta</th><th>Note</th><th>Urna</th><th>Totale pagato</th><th>Fattura</th>{archive_financial_headers}<th>Stati</th><th>Azione</th></tr></thead><tbody>{self.practice_rows(month_items,True,selectable=user['role']=='admin')}</tbody></table></div>'''
         if fragment_key is not None:
             return self.send_html(month_table_html(groups.get(fragment_key,[])))
         collapsed_months=set(parse_preference_list(load_preferences(user["id"]).get("archive_collapsed_months","")))
@@ -19074,7 +19207,22 @@ class App(BaseHTTPRequestHandler):
         # per "/archivio/pratiche" con revealId:'archiveList' (stessa
         # tecnica anti-flash di prima) e rowHighlight (evidenzia+dissolve
         # la riga da cui si torna, stesso comportamento di prima).
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>ARCHIVIO</h1><div class="sub">{total_rows} pratiche trovate{promemoria_label}</div></div></div>{results_html}{filters_html}<script>function toggleArchiveMonth(button){{const content=button.closest('.month-block').querySelector('.month-content');const closing=button.getAttribute('aria-expanded')==='true';button.setAttribute('aria-expanded',String(!closing));button.textContent=closing?'+':'-';button.setAttribute('aria-label',(closing?'Apri ':'Chiudi ')+button.closest('.month-heading').querySelector('h2').textContent);content.hidden=closing;if(!closing&&content.dataset.lazyMonth&&!content.dataset.loaded){{content.dataset.loaded='1';content.innerHTML='<p class="sub">Caricamento…</p>';const params=new URLSearchParams(location.search);params.set('arch_mese',content.dataset.lazyMonth);params.set('arch_frammento','1');fetch('/archivio/pratiche?'+params.toString(),{{credentials:'same-origin'}}).then(function(res){{if(!res.ok)throw new Error('http');return res.text();}}).then(function(html){{content.innerHTML=html;}}).catch(function(){{content.dataset.loaded='';content.innerHTML='<p class="sub">Impossibile caricare le pratiche. Tocca di nuovo +.</p>';}});}}const monthKey=button.dataset.monthKey;if(monthKey){{const payload=new URLSearchParams();payload.set('mese',monthKey);payload.set('chiuso',closing?'1':'0');fetch('/archivio/mese-stato',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:payload.toString()}}).catch(function(){{}});}}}}</script></main>'''
+        # Eliminazione in blocco (richiesta esplicita dell'utente, 04/12/2026):
+        # solo amministratore; "Seleziona" mostra le caselle, la barra in basso
+        # porta al riepilogo (/pratiche/elimina-blocco/anteprima) senza
+        # modificare nulla finche' non si conferma li'.
+        select_button=''
+        select_bar=''
+        deleted_flash=''
+        if user["role"]=="admin":
+            select_button='<button class="btn ghost" type="button" onclick="archiveStartSelection(this)">Seleziona</button>' if total_rows else ''
+            select_bar='''<div class="disposal-select-bar archive-select-bar"><span class="disposal-select-count"><span data-archive-count>0 pratiche selezionate</span><small>Tocca le pratiche da eliminare. I mesi chiusi si aprono con +.</small></span><button class="btn ghost" type="button" onclick="archiveCancelSelection(this)">Annulla</button><button class="btn danger-btn" type="button" data-archive-submit disabled onclick="archiveSubmitSelection(this)">Elimina selezionate</button></div><form id="archiveSelectionForm" method="post" action="/pratiche/elimina-blocco/anteprima" hidden><input type="hidden" name="practice_ids" value=""></form>'''
+            done=q.get("eliminate",[""])[0]
+            if done.isdigit():
+                moved=q.get("rinumerate",[""])[0]
+                moved_text=(" 1 altra pratica ha cambiato numero." if int(moved)==1 else f" {int(moved)} altre pratiche hanno cambiato numero.") if moved.isdigit() and int(moved) else ""
+                deleted_flash=f'<div class="flash">{"Eliminata definitivamente 1 pratica" if int(done)==1 else f"Eliminate definitivamente {int(done)} pratiche"}.{moved_text}</div>'
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>ARCHIVIO</h1><div class="sub">{total_rows} pratiche trovate{promemoria_label}</div></div>{select_button}</div>{deleted_flash}{results_html}{filters_html}{select_bar}<script>function toggleArchiveMonth(button){{const content=button.closest('.month-block').querySelector('.month-content');const closing=button.getAttribute('aria-expanded')==='true';button.setAttribute('aria-expanded',String(!closing));button.textContent=closing?'+':'-';button.setAttribute('aria-label',(closing?'Apri ':'Chiudi ')+button.closest('.month-heading').querySelector('h2').textContent);content.hidden=closing;if(!closing&&content.dataset.lazyMonth&&!content.dataset.loaded){{content.dataset.loaded='1';content.innerHTML='<p class="sub">Caricamento…</p>';const params=new URLSearchParams(location.search);params.set('arch_mese',content.dataset.lazyMonth);params.set('arch_frammento','1');fetch('/archivio/pratiche?'+params.toString(),{{credentials:'same-origin'}}).then(function(res){{if(!res.ok)throw new Error('http');return res.text();}}).then(function(html){{content.innerHTML=html;}}).catch(function(){{content.dataset.loaded='';content.innerHTML='<p class="sub">Impossibile caricare le pratiche. Tocca di nuovo +.</p>';}});}}const monthKey=button.dataset.monthKey;if(monthKey){{const payload=new URLSearchParams();payload.set('mese',monthKey);payload.set('chiuso',closing?'1':'0');fetch('/archivio/mese-stato',{{method:'POST',headers:{{'Content-Type':'application/x-www-form-urlencoded'}},body:payload.toString()}}).catch(function(){{}});}}}}</script></main>'''
         body=body.replace('<label>Servizio</label><select name="servizio">','<label>Tipo cremazione</label><select name="servizio">')
         self.send_html(layout("Archivio",body,user))
 
@@ -23157,6 +23305,138 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             print("[PERMANENT_DELETE] errore cancellazione definitiva", flush=True)
             print(traceback.format_exc(), flush=True)
             return self.error_page("Errore cancellazione definitiva", f"La cancellazione definitiva non e stata completata. Il database e stato riportato allo stato precedente. Dettaglio: {type(exc).__name__}: {exc}", "/cestino")
+
+    def bulk_delete_preview_page(self,user):
+        """Riepilogo (sola lettura) delle pratiche spuntate nell'Archivio:
+        cosa verra' eliminato, cosa resta e quali pratiche cambiano numero.
+        Nessun dato viene modificato qui."""
+        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può eliminare pratiche in blocco")
+        f=self.form()
+        ids=parse_practice_id_list(f.get("practice_ids",""))
+        if not ids:
+            return self.error_page("Nessuna pratica selezionata","Torna all'Archivio, tocca Seleziona e spunta le pratiche da eliminare.","/archivio/pratiche")
+        with db() as c:
+            details,renumber=bulk_delete_details(c,ids)
+        if not details:
+            return self.error_page("Pratiche non trovate","Le pratiche selezionate non esistono più.","/archivio/pratiche")
+        blocked=[d for d in details if d["foreign_refs"]]
+        cards=[]
+        for d in details:
+            p=d["practice"]
+            owner=(p["collaborator_name"] or ((p["owner_first_name"] or "")+" "+(p["owner_last_name"] or "")).strip()) or "-"
+            animal=(p["animal_name"] or p["species"] or "-")
+            removed=[]
+            if d["payments"]:removed.append(f'{d["payments"]} pagament{"o" if d["payments"]==1 else "i"} ({money_it(d["payments_total"])})')
+            invoices=d["invoices"]+([d["invoice_number"]] if d["invoice_number"] and d["invoice_number"] not in d["invoices"] else [])
+            if invoices:removed.append("fattura n. "+", ".join(esc(i) for i in invoices))
+            if d["balance"]:removed.append(f'{d["balance"]} moviment{"o" if d["balance"]==1 else "i"} in Bilanci ({money_it(d["balance_cents"]/100)})')
+            if d["balance_deleted"]:removed.append(f'{d["balance_deleted"]} voc{"e" if d["balance_deleted"]==1 else "i"} tra i movimenti eliminati di recente')
+            if d["items"]:removed.append(f'{d["items"]} voc{"e" if d["items"]==1 else "i"} di urne/calchi/accessori')
+            if p["ddt_number"]:removed.append(f'DDT n. {p["ddt_number"]} e il suo PDF')
+            if d["whatsapp"]:removed.append(f'{d["whatsapp"]} messagg{"io" if d["whatsapp"]==1 else "i"} WhatsApp')
+            if d["vouchers"]:removed.append(f'{len(d["vouchers"])} buon{"o" if len(d["vouchers"])==1 else "i"} veterinario maturat{"o" if len(d["vouchers"])==1 else "i"} da questa pratica')
+            removed.append("storico della pratica")
+            kept=[]
+            if d["used_voucher"]:kept.append(f'il buono veterinario usato da questa pratica torna disponibile')
+            if d["events"]:kept.append("in Calendario restano, scollegati: "+", ".join(f'{esc(e["title"])} ({esc(date_it((e["start_at"] or "")[:10]))})' for e in d["events"]))
+            if d["urn_moves"]:kept.append(f'{d["urn_moves"]} moviment{"o" if d["urn_moves"]==1 else "i"} di magazzino urne (le giacenze non cambiano)')
+            for b in d["disposals"]:kept.append(f'lo scarico smaltimenti {esc(date_it(b["period_from"]))} – {esc(date_it(b["period_to"]))} perde questa pratica (il totale salvato nello scarico non cambia)')
+            for t in d["transfers"]:kept.append(f'il trasporto {esc(t["from_site"])} → {esc(t["to_site"])} perde questa pratica')
+            warn=f'<div class="flash warning">Non si può eliminare: un movimento di Bilanci di un\'altra pratica è collegato a un movimento di questa.</div>' if d["foreign_refs"] else ''
+            state="Nel Cestino" if p["deleted_at"] else (p["status"] or "-")
+            cards.append(f'''<article class="section bulk-delete-card"><h2>{esc(d["number"])} · {esc(animal)}</h2><p class="sub">{esc(owner)} · {esc(date_it(p["pickup_date"] or p["created_at"]))} · {esc(state)} · Circuito {payment_channel(p)}</p>{warn}<p><b>Verrà eliminato:</b></p><ul>{''.join(f"<li>{x}</li>" for x in removed)}</ul>{('<p><b>Resta:</b></p><ul>'+''.join(f"<li>{x}</li>" for x in kept)+'</ul>') if kept else ''}</article>''')
+        if renumber:
+            examples=''.join(f'<li>{esc(old)} → {esc(new)}</li>' for _,old,new in renumber[:8])
+            more=f'<li>… e altre {len(renumber)-8}</li>' if len(renumber)>8 else ''
+            renumber_html=f'<section class="section"><h2>Rinumerazione</h2><p>Dopo l\'eliminazione <b>{'1 altra pratica cambierà numero' if len(renumber)==1 else f'{len(renumber)} altre pratiche cambieranno numero'}</b>, come succede con il Cestino:</p><ul>{examples}{more}</ul></section>'
+        else:
+            renumber_html='<section class="section"><h2>Rinumerazione</h2><p class="sub">Nessun\'altra pratica cambierà numero.</p></section>'
+        n=len(details)
+        ids_value=",".join(str(d["practice"]["id"]) for d in details)
+        if blocked:
+            confirm_html=f'<section class="section"><div class="flash warning">Togli dalla selezione le pratiche segnalate sopra ({", ".join(esc(d["number"]) for d in blocked)}) e riprova. Nessun dato è stato modificato.</div><a class="btn ghost" href="/archivio/pratiche">Torna all\'Archivio</a></section>'
+        else:
+            confirm_html=f'''<section class="section bulk-delete-confirm"><h2>Conferma</h2><p>Le {n} pratiche e i dati elencati sopra verranno <b>eliminati definitivamente</b>: non passano dal Cestino e <b>non si possono recuperare</b>, se non dal backup. Prima di confermare assicurati che il backup notturno sia attivo (Cestino → Cerca nei backup).</p><form method="post" action="/pratiche/elimina-blocco" onsubmit="return confirm('Eliminare definitivamente {n} pratiche? Non si potrà tornare indietro.')"><input type="hidden" name="practice_ids" value="{ids_value}"><input type="hidden" name="expected_count" value="{n}"><div class="field"><label>Per confermare scrivi {BULK_DELETE_CONFIRM_WORD}</label><input name="confirm_delete" autocomplete="off" autocapitalize="characters" required pattern="\\s*[Ee][Ll][Ii][Mm][Ii][Nn][Aa]\\s*"></div><div class="actions" style="margin-top:14px"><button class="btn danger-btn" type="submit">Elimina definitivamente {n} pratiche</button><a class="btn ghost" href="/archivio/pratiche">Annulla</a></div></form></section>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Elimina pratiche selezionate</h1><div class="sub">{n} pratiche selezionate. Controlla il riepilogo: per ora nessun dato è stato modificato.</div></div><a class="btn ghost" href="/archivio/pratiche">Annulla</a></div><div class="grid">{''.join(cards)}{renumber_html}{confirm_html}</div></main>'''
+        self.send_html(layout("Elimina pratiche selezionate",body,user))
+
+    def bulk_delete_practices(self,c,ids,user_id,stamp):
+        """Elimina definitivamente le pratiche indicate e SOLO i dati legati a
+        loro (vedi bulk_delete_details). Va chiamata dentro una transazione:
+        se qualcosa fallisce non viene eliminato nulla. Ritorna
+        (numeri eliminati, PDF da togliere dal disco, pratiche rinumerate)."""
+        marks=','.join('?' for _ in ids)
+        practices=c.execute(f"SELECT * FROM practices WHERE id IN ({marks})",tuple(ids)).fetchall()
+        if len(practices)!=len(ids):raise ValueError("Alcune pratiche selezionate non esistono più")
+        renumber=bulk_delete_renumber_plan(c,practices)
+        # Bilanci: prima le righe collegate (storni/rettifiche) poi le altre;
+        # un movimento di un'altra pratica collegato a questi blocca tutto.
+        if c.execute(f"""SELECT 1 FROM balance_movements o WHERE o.related_movement_id IN (SELECT id FROM balance_movements WHERE practice_id IN ({marks}))
+                         AND (o.practice_id IS NULL OR o.practice_id NOT IN ({marks})) LIMIT 1""",(*ids,*ids)).fetchone():
+            raise ValueError("Un movimento di Bilanci di un'altra pratica è collegato a una delle pratiche selezionate")
+        for _ in range(1000):
+            cur=c.execute(f"""DELETE FROM balance_movements WHERE practice_id IN ({marks})
+                              AND id NOT IN (SELECT related_movement_id FROM balance_movements WHERE related_movement_id IS NOT NULL)""",tuple(ids))
+            if not cur.rowcount:break
+        if c.execute(f"SELECT 1 FROM balance_movements WHERE practice_id IN ({marks}) LIMIT 1",tuple(ids)).fetchone():
+            raise ValueError("Movimenti di Bilanci collegati tra loro non eliminabili")
+        c.execute(f"DELETE FROM balance_movement_deletions WHERE practice_id IN ({marks})",tuple(ids))
+        # Buoni veterinario: quello USATO da una pratica eliminata torna
+        # disponibile; quelli MATURATI da una pratica eliminata spariscono
+        # (o restano scollegati se una pratica non selezionata li ha usati).
+        for p in practices:
+            if p["used_voucher_id"]:
+                c.execute(f"""UPDATE veterinarian_vouchers SET status='Maturato',used_at=NULL,
+                               practice_id=CASE WHEN practice_id IN ({marks}) THEN NULL ELSE practice_id END,
+                               note=COALESCE(note,'') || ' - di nuovo disponibile: pratica di prova eliminata'
+                             WHERE id=? AND status='Usato' AND (practice_id IS NULL OR practice_id=? OR practice_id NOT IN ({marks}))""",(*ids,p["used_voucher_id"],p["id"],*ids))
+        generated=c.execute(f"""SELECT v.id FROM veterinarian_vouchers v WHERE v.practice_id IN ({marks})
+                                AND NOT EXISTS(SELECT 1 FROM practices x WHERE x.used_voucher_id=v.id AND x.id=v.practice_id)""",tuple(ids)).fetchall()
+        for v in generated:
+            used_elsewhere=c.execute(f"SELECT 1 FROM practices WHERE used_voucher_id=? AND id NOT IN ({marks}) LIMIT 1",(v["id"],*ids)).fetchone()
+            if used_elsewhere:
+                c.execute("UPDATE veterinarian_vouchers SET practice_id=NULL,note=COALESCE(note,'') || ' - pratica eliminata definitivamente' WHERE id=?",(v["id"],))
+            else:
+                c.execute("DELETE FROM veterinarian_vouchers WHERE id=?",(v["id"],))
+        c.execute(f"UPDATE veterinarian_vouchers SET practice_id=NULL WHERE practice_id IN ({marks})",tuple(ids))
+        c.execute(f"DELETE FROM whatsapp_messages WHERE practice_id IN ({marks})",tuple(ids))
+        c.execute(f"DELETE FROM whatsapp_inbound_messages WHERE practice_id IN ({marks})",tuple(ids))
+        c.execute(f"DELETE FROM practice_history WHERE practice_id IN ({marks})",tuple(ids))
+        pdf_names=[]
+        for p in practices:
+            if p["ddt_pdf"]:pdf_names.append(p["ddt_pdf"])
+            if p["practice_number"]:pdf_names.append(f"DCS-BOZZA-{p['practice_number']}.pdf")
+        # pagamenti, fatture per movimento, voci, scarichi e trasporti:
+        # ON DELETE CASCADE; calendario, notifiche e magazzino urne: SET NULL
+        c.execute(f"DELETE FROM practices WHERE id IN ({marks})",tuple(ids))
+        # rinumerazione: dal numero piu' alto al piu' basso, cosi' ogni passo
+        # usa la stessa regola del Cestino (shift_sequence_after_delete)
+        numbers=[sequence_code_parts(p["practice_number"]) for p in practices if not p["deleted_at"]]
+        for prefix,value,width in sorted((x for x in numbers if x),key=lambda x:(x[0],-x[1])):
+            self.shift_sequence_after_delete(c,format_sequence_code(prefix,value,width),user_id,stamp)
+        deleted_numbers=[p["original_practice_number"] or p["practice_number"] for p in practices]
+        return deleted_numbers,pdf_names,len(renumber)
+
+    def bulk_delete_submit(self,user):
+        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può eliminare pratiche in blocco")
+        f=self.form()
+        ids=parse_practice_id_list(f.get("practice_ids",""))
+        if f.get("confirm_delete","").strip().upper()!=BULK_DELETE_CONFIRM_WORD:
+            return self.error_page("Conferma mancante",f"Per eliminare le pratiche scrivi {BULK_DELETE_CONFIRM_WORD} nel campo di conferma. Nessun dato è stato modificato.","/archivio/pratiche")
+        expected=f.get("expected_count","").strip()
+        if not ids or not expected.isdigit() or int(expected)!=len(ids):
+            return self.error_page("Selezione cambiata","La selezione non corrisponde al riepilogo: ripeti l'operazione dall'Archivio. Nessun dato è stato modificato.","/archivio/pratiche")
+        stamp=now()
+        try:
+            with db() as c:
+                numbers,pdf_names,renumbered=self.bulk_delete_practices(c,ids,user["id"],stamp)
+        except Exception as exc:
+            print("[BULK_DELETE] errore eliminazione in blocco", flush=True)
+            print(traceback.format_exc(), flush=True)
+            return self.error_page("Eliminazione non eseguita",f"Non è stata eliminata nessuna pratica. Dettaglio: {type(exc).__name__}: {exc}","/archivio/pratiche")
+        self.remove_practice_pdfs(pdf_names)
+        print(f"[BULK_DELETE] eliminate={len(numbers)} pratiche={','.join(numbers)} rinumerate={renumbered} da={user['id']}",flush=True)
+        self.redirect(f"/archivio/pratiche?eliminate={len(numbers)}&rinumerate={renumbered}")
 
     def assign_ddt(self,user,pid):
         stamp=now(); date=rome_now().date().isoformat()
