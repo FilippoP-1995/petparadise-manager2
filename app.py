@@ -10997,6 +10997,7 @@ class App(BaseHTTPRequestHandler):
         if match: return self.api_veterinarian_vouchers(user, int(match.group(1)))
         if path == "/nuova": return self.new_page(user)
         if path == "/pratiche": return self.archive_home(user)
+        if path == "/archivio": return self.redirect("/archivio/pratiche")
         if path == "/archivio/pratiche": return self.archive(user)
         if path == "/archivio/clienti": return self.clients_archive(user)
         if path == "/cestino": return self.trash_page(user)
@@ -23132,7 +23133,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
             done=(parse_qs(urlparse(getattr(self,"path","")).query).get("svuotato") or [""])[0]
             if done.isdigit():content=f'<div class="flash">Cestino svuotato: {int(done)} pratiche eliminate definitivamente.</div>'+content
         backup_link='<section class="section"><p class="sub">Non trovi una pratica nemmeno qui? Potrebbe essere stata eliminata definitivamente: cercala nei backup notturni.</p><a class="btn ghost" href="/cestino/backup">Cerca nei backup</a></section>' if user["role"]=="admin" else ''
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cestino</h1><div class="sub">Pratiche eliminate ma ancora recuperabili.</div></div><a class="btn ghost" href="/archivio">Torna all archivio</a></div>{content}{empty_html}{backup_link}</main>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cestino</h1><div class="sub">Pratiche eliminate ma ancora recuperabili.</div></div><a class="btn ghost" href="/archivio/pratiche">Torna all'archivio</a></div>{content}{empty_html}{backup_link}</main>'''
         self.send_html(layout("Cestino", body, user))
 
     def snooze_backup_alert(self,user):
