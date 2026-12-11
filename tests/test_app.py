@@ -3692,7 +3692,10 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.cremation_schedule(admin)
         page = rendered[-1]
         self.assertIn(f'href="/calendario/{event_id}?return_to={quote(self.handler.path+f"&open_cycle={cycle_id}",safe="")}"', page)
-        self.assertIn('>Vedi riconsegna</span>', page)
+        # richiesta esplicita dell'utente: il tasto verde mostra giorno e
+        # orario dell'evento di riconsegna al posto di "Vedi riconsegna"
+        self.assertIn('>Mar 21/07 · 10:00</span>', page)
+        self.assertNotIn('>Vedi riconsegna</span>', page)
         self.assertNotIn(f'href="/calendario/nuovo?linked_practice_id={pid}&return_to=', page)
         self.assertNotIn('>Fissa riconsegna</span>', page)
 
@@ -3791,6 +3794,57 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.cremation_schedule(admin)
         page = rendered[-1]
         self.assertIn("COMPLETATO", page)
+
+    def test_cremation_fixed_delivery_button_shows_day_time_and_zone_in_day_and_week_view(self):
+        # Richiesta esplicita dell'utente: fissata la riconsegna, il tasto
+        # verde mostra giorno e orario dell'evento e, se c'e', la zona;
+        # cliccandolo si apre sempre il dettaglio dell'evento. Il tasto blu
+        # "Fissa riconsegna" resta per l'animale senza riconsegna.
+        with app.db() as conn:
+            admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone(); stamp = app.now()
+            cycle_id = conn.execute(
+                "INSERT INTO cremation_cycles(cycle_date,status,planned_start,planned_end,actual_end,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                ("2026-07-20", "completato", "08:00", "09:30", stamp, stamp, stamp),
+            ).lastrowid
+            pids = []
+            for number, name in (("CR-ZONA1", "Sam"), ("CR-ZONA2", "Luna"), ("CR-ZONA3", "Toby")):
+                pids.append(conn.execute(
+                    """INSERT INTO practices(practice_number,request_origin,destination_branch,status,service_type,
+                       pickup_date,created_at,updated_at,created_by,animal_name,cremation_cycle_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (number, "Privato", "Livorno", "Da consegnare", "Cremazione singola", "2026-07-20", stamp, stamp,
+                     admin["id"], name, cycle_id),
+                ).lastrowid)
+            ev_sam = conn.execute(
+                """INSERT INTO calendar_events(event_type,title,animal_name,linked_practice_id,operator_name,start_at,end_at,zone,event_status,created_by,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("Riconsegna","RICONSEGNA SAM","Sam",pids[0],"Serena","2026-07-24T15:30:00","2026-07-24T16:00:00","Empoli","In programma",admin["id"],stamp,stamp),
+            ).lastrowid
+            ev_luna = conn.execute(
+                """INSERT INTO calendar_events(event_type,title,animal_name,linked_practice_id,operator_name,start_at,end_at,all_day,event_status,created_by,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("Riconsegna in sede","RICONSEGNA LUNA","Luna",pids[1],"Serena","2026-07-25T00:00:00","2026-07-25T23:59:00",1,"In programma",admin["id"],stamp,stamp),
+            ).lastrowid
+        for path in ("/programma-cremazioni?data=2026-07-20", "/programma-cremazioni?data=2026-07-20&vista=settimana"):
+            rendered = []
+            self.handler.path = path
+            self.handler.send_html = lambda content, *args: rendered.append(content)
+            self.handler.cremation_schedule(admin)
+            page = rendered[-1]
+            back = quote(path+f"&open_cycle={cycle_id}", safe="")
+            self.assertIn(f'href="/calendario/{ev_sam}?return_to={back}">', page)
+            self.assertIn(f'href="/calendario/{ev_luna}?return_to={back}">', page)
+            self.assertIn('>Sam: Ven 24/07 · 15:30 · Empoli</span>', page)
+            # evento tutto il giorno senza zona: solo il giorno
+            self.assertIn('>Luna: Sab 25/07</span>', page)
+            self.assertIn('>Fissa riconsegna Toby</span>', page)
+            self.assertNotIn('Vedi riconsegna', page)
+
+    def test_cycle_delivery_button_text_formats(self):
+        self.assertEqual(app.cycle_delivery_button_text("2026-12-18T10:30:00", 0, "Livorno"), "Ven 18/12 · 10:30 · Livorno")
+        self.assertEqual(app.cycle_delivery_button_text("2026-12-18T10:30", 0, ""), "Ven 18/12 · 10:30")
+        self.assertEqual(app.cycle_delivery_button_text("2026-12-18T00:00:00", 1, None), "Ven 18/12")
+        self.assertEqual(app.cycle_delivery_button_text("2026-12-18T10:30:00", 0, "DA DECIDERE"), "Ven 18/12 · 10:30")
+        self.assertEqual(app.cycle_delivery_button_text("", 0, "Pisa"), "Vedi riconsegna · Pisa")
 
     def test_cremation_day_view_lists_heaviest_animal_first_in_a_shared_cycle(self):
         # Richiesta esplicita dell'utente: nei cicli con piu' animali, il
@@ -8624,16 +8678,11 @@ class PetParadiseTests(unittest.TestCase):
         with app.db() as conn:
             self.assertIn("delivery_zone",{row[1] for row in conn.execute("PRAGMA table_info(practices)")})
 
-    def test_event_start_time_moves_to_end_time_when_the_keyboard_closes(self):
-        # Richiesta esplicita dell'utente (20/11/2026): chiusa la tastiera
-        # sull'orario di inizio si passa da soli all'orario di fine.
-        self.assertIn("function ppmFocusEndTimeAfterStart(input,ev)",app.APP_JS)
-        self.assertIn("if(ev)ppmFocusEndTimeAfterStart(input,ev);",app.APP_JS)
-        # 21/11/2026: su iPhone la spunta chiude la tastiera e non si puo'
-        # riaprirla da codice; si passa alla fine con l'ultima cifra
-        # dell'inizio, mentre la tastiera e' ancora aperta.
-        self.assertIn("if(input.name==='start_time'&&input.dataset.timeComplete==='1')",app.APP_JS)
-        self.assertIn("function ppmMoveToEndTime(input)",app.APP_JS)
+    def test_event_start_time_does_not_open_end_time_by_itself(self):
+        # Richiesta esplicita dell'utente (11/12/2026): tolto il passaggio
+        # automatico inizio -> fine; ogni orario si apre solo toccandolo.
+        for removed in ("ppmFocusEndTimeAfterStart","ppmMoveToEndTime","ppmEndTimeTarget","__ppmLastPointerAt"):
+            self.assertNotIn(removed,app.APP_JS)
         with app.db() as conn:
             admin=conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
         rendered=[]
@@ -17444,7 +17493,7 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.cremation_schedule(admin)
         page = rendered[-1]
         self.assertIn('class="cremation-action-btn cremation-action-active"', page)
-        self.assertIn('>Vedi riconsegna</span>', page)
+        self.assertIn('>Gio 23/07 · 10:00</span>', page)
 
     def test_lookup_panel_anchors_to_the_lookup_container_not_just_the_input(self):
         # bug segnalato dall'utente su iPhone: l'elenco risultati della

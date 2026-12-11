@@ -1342,6 +1342,23 @@ DELIVERY_ZONE_UNDECIDED = "DA DECIDERE"
 DELIVERY_ZONE_OPTIONS = tuple(PROVENANCE_LABELS.items()) + ((DELIVERY_ZONE_UNDECIDED, "DA DECIDERE"),)
 
 
+def cycle_delivery_button_text(start_at,all_day=0,zone=""):
+    """Testo del tasto verde della riconsegna nel Programma Cremazioni:
+    giorno e orario dell'evento, piu' la zona se presente (es. "Gio 18/12 · 10:30 · Livorno")."""
+    raw=str(start_at or "").strip()
+    parts=[]
+    try:
+        moment=datetime.fromisoformat(raw.replace(" ","T")) if len(raw)>10 else datetime.fromisoformat(raw[:10])
+        day=("Lun","Mar","Mer","Gio","Ven","Sab","Dom")[moment.weekday()]+" "+moment.strftime("%d/%m")
+        parts.append(day)
+        if not all_day and len(raw)>10:parts.append(moment.strftime("%H:%M"))
+    except (ValueError,TypeError):
+        parts.append("Vedi riconsegna")
+    zone=str(zone or "").strip()
+    if zone and zone!=DELIVERY_ZONE_UNDECIDED:parts.append(zone)
+    return " · ".join(parts)
+
+
 def order_email_settings(conn):
     defaults={
         "order_recipient_email":"[QUI INSERIRÒ IL MIO INDIRIZZO EMAIL]",
@@ -7527,35 +7544,13 @@ function calendarInitTimeWheel(wheel){if(!wheel||wheel.dataset.ready)return;whee
   },90);},{passive:true}));}
 function calendarTimeRenderDigits(input,digits){digits=String(digits||'').replace(/\D/g,'').slice(0,4);input.dataset.timeDigits=digits;input.dataset.timeEditing='1';input.dataset.timeComplete=digits.length===4?'1':'0';input.value=digits.length<=2?digits:digits.slice(0,2)+':'+digits.slice(2);try{input.setSelectionRange(input.value.length,input.value.length);}catch(_error){}if(digits.length===4){const hour=Number(digits.slice(0,2)),minute=Number(digits.slice(2));if(hour<24&&minute<60)calendarSyncTimeWheel(input,true);}}
 function calendarTimeBeforeInput(input,event){if(!event)return;const type=event.inputType||'';if(type==='deleteContentBackward'){event.preventDefault();let digits=(input.dataset.timeEditing==='1'?input.dataset.timeDigits:input.value.replace(/\D/g,'')).slice(0,-1);calendarTimeRenderDigits(input,digits);return;}if(!type.startsWith('insert')||!event.data)return;const incoming=(event.data.match(/\d/g)||[]).join('');if(!incoming)return;event.preventDefault();const selected=input.selectionStart!==input.selectionEnd;let digits=(input.dataset.timeEditing==='1'&&!selected?input.dataset.timeDigits||'':'');for(const digit of incoming){if(digits.length>=4)digits='';digits+=digit;}calendarTimeRenderDigits(input,digits);
-  // Orario di inizio completo (4 cifre valide): si passa subito alla fine
-  // mentre la tastiera e' ancora aperta, cosi' iPhone la lascia aperta sul
-  // nuovo campo (richiesta esplicita dell'utente, 21/11/2026: con la sola
-  // spunta iOS non permette di riaprire la tastiera da codice).
-  if(input.name==='start_time'&&input.dataset.timeComplete==='1'){const h=Number(digits.slice(0,2)),m=Number(digits.slice(2));if(h<24&&m<60)ppmMoveToEndTime(input);}
 }
 function calendarTimeInput(input){if(input.dataset.timeEditing==='1')return;let digits=input.value.replace(/\D/g,'').slice(0,4);input.dataset.timeDigits=digits;input.dataset.timeComplete='0';if(digits.length===4){const hour=Number(digits.slice(0,2)),minute=Number(digits.slice(2));if(hour<24&&minute<60){input.value=`${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')}`;input.dataset.timeComplete='1';calendarSyncTimeWheel(input,true);}}}
 function calendarTimeFocus(input){document.querySelectorAll('[data-time-wheel]').forEach(wheel=>{if(!input.closest('.calendar-datetime-row').contains(wheel))wheel.hidden=true;});input.dataset.timeEditing='0';input.dataset.timeDigits=input.value.replace(/\D/g,'').slice(0,4);const wheel=input.closest('.calendar-datetime-row')?.querySelector('[data-time-wheel]');if(wheel){calendarInitTimeWheel(wheel);wheel.hidden=false;calendarSyncTimeWheel(input,false);}}
-// Orario di inizio confermato chiudendo la tastiera (spunta/"Fine" di iOS):
-// si passa da soli all'orario di fine, gia' aperto (richiesta esplicita
-// dell'utente, 20/11/2026). Solo se la tastiera e' stata chiusa senza toccare
-// la pagina: un tocco su un altro campo, sulla rotella o altrove non sposta
-// nulla. La fine continua a seguire l'inizio (ppmInitEventKeepDuration),
-// perche' il "change" dell'inizio arriva prima di questo spostamento.
-document.addEventListener('pointerdown',function(e){window.__ppmLastPointerAt=Date.now();},true);
-function ppmEndTimeTarget(input){
-  if(!input||input.name!=='start_time'||!input.form)return null;
-  const end=input.form.elements['end_time'];
-  if(!end||end===input||end.disabled||end.closest('[hidden]'))return null;
-  return end;
-}
-function ppmMoveToEndTime(input){const end=ppmEndTimeTarget(input);if(!end)return false;end.focus();try{end.setSelectionRange(0,end.value.length);}catch(_error){}return true;}
-function ppmFocusEndTimeAfterStart(input,ev){
-  if(!input||!input.value||!ppmEndTimeTarget(input))return false;
-  if(ev&&ev.relatedTarget)return false;
-  if(Date.now()-(window.__ppmLastPointerAt||0)<700)return false;
-  return ppmMoveToEndTime(input);
-}
-document.addEventListener('focusout',function(e){const t=e.target;if(t&&t.type==='time'&&t.name==='start_time'&&t.form&&t.form.hasAttribute('data-event-keep-duration'))ppmFocusEndTimeAfterStart(t,e);});
+// Richiesta esplicita dell'utente (11/12/2026): tolto il passaggio
+// automatico dall'orario di inizio a quello di fine (20-21/11/2026). Ogni
+// orario si apre solo toccandolo; la fine continua a seguire l'inizio
+// (ppmInitEventKeepDuration).
 function calendarTimeBlur(input,ev){
   // bug segnalato dall'utente: digitando l'orario a tastiera (non tramite la
   // rotella) e confermando con la spunta "Fine"/Done della tastiera iOS, il
@@ -7568,7 +7563,6 @@ function calendarTimeBlur(input,ev){
   const wasEditingManually=input.dataset.timeEditing==='1';
   let digits=(input.dataset.timeDigits||input.value.replace(/\D/g,'')).slice(0,4);input.dataset.timeEditing='0';if(!digits){input.value='';input.dispatchEvent(new Event('change',{bubbles:true}));return;}if(digits.length<=2){const hour=Number(digits);input.value=hour<24?`${String(hour).padStart(2,'0')}:00`:'';}else if(digits.length===3){const hour=Number(digits.slice(0,2)),minute=Number(digits.slice(2))*10;input.value=hour<24&&minute<60?`${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')}`:'';}else{const hour=Number(digits.slice(0,2)),minute=Number(digits.slice(2));input.value=hour<24&&minute<60?`${String(hour).padStart(2,'0')}:${String(minute).padStart(2,'0')}`:'';}input.dataset.timeDigits=input.value.replace(/\D/g,'');input.dataset.timeComplete=input.value?'1':'0';if(input.value)calendarSyncTimeWheel(input,false);input.dispatchEvent(new Event('change',{bubbles:true}));
   if(wasEditingManually){const wheel=input.closest('.calendar-datetime-row')?.querySelector('[data-time-wheel]');if(wheel)wheel.hidden=true;}
-  if(ev)ppmFocusEndTimeAfterStart(input,ev);
 }
 function calendarOpenTimePicker(button){const native=button.parentElement.querySelector('.calendar-native-time'),text=button.parentElement.querySelector('[data-time-entry]');native.value=/^\d{2}:\d{2}$/.test(text.value)?text.value:'';native.onchange=()=>{text.value=native.value;calendarTimeInput(text);};if(native.showPicker)native.showPicker();else native.click();}
 function calendarRenumberAnimals(){document.querySelectorAll('[data-calendar-list="animal"] .calendar-repeat-row').forEach((row,index)=>{const title=row.querySelector('.calendar-animal-title');if(title){const fallback=`ANIMALE ${index+1}`;title.dataset.fallback=fallback;if(title.dataset.hasContent!=='1')title.textContent=fallback;}const remove=row.querySelector('[data-remove-animal]');if(remove)remove.hidden=index===0;});}
@@ -15493,10 +15487,10 @@ class App(BaseHTTPRequestHandler):
             delivery_event_by_practice={}
             if practice_ids:
                 marks=','.join('?' for _ in practice_ids)
-                for erow in c.execute(f"""SELECT linked_practice_id,id FROM calendar_events
+                for erow in c.execute(f"""SELECT linked_practice_id,id,start_at,all_day,zone FROM calendar_events
                                           WHERE linked_practice_id IN ({marks}) AND event_type IN ('Riconsegna','Riconsegna in sede')
                                             AND (deleted_at IS NULL OR deleted_at='') ORDER BY id""",tuple(practice_ids)):
-                    delivery_event_by_practice[erow["linked_practice_id"]]=erow["id"]
+                    delivery_event_by_practice[erow["linked_practice_id"]]=erow
 
         cycle_numbers={cycle["id"]:idx+1 for idx,cycle in enumerate(cycles)}
         insertable_cycles=[(cycle_numbers[c2["id"]],c2["id"]) for c2 in cycles if c2["status"]!="completato" and len(cycle_practices.get(c2["id"],[]))<2]
@@ -15728,7 +15722,8 @@ class App(BaseHTTPRequestHandler):
                     actions.append(f'<span class="cremation-completed-note">Completato alle {esc(cycle["actual_end"][11:16])} {lucide("check-circle")}</span>')
                 for animal_row in animals:
                     delivery_label=f' {esc(animal_row["animal_name"])}' if len(animals)>1 and animal_row["animal_name"] else ""
-                    existing_delivery_id=delivery_event_by_practice.get(animal_row["id"])
+                    existing_delivery=delivery_event_by_practice.get(animal_row["id"])
+                    existing_delivery_id=existing_delivery["id"] if existing_delivery else None
                     # open_cycle va dentro il return_to (fa parte dell'URL a
                     # cui si torna, non di /calendario che non lo conosce):
                     # stesso meccanismo gia' esistente di
@@ -15736,7 +15731,7 @@ class App(BaseHTTPRequestHandler):
                     # ciclo di provenienza anche tornando da qui.
                     cycle_return_to=quote(self.path+('&' if '?' in self.path else '?')+f'open_cycle={cycle["id"]}',safe="")
                     if existing_delivery_id:
-                        actions.append(f'<a class="cremation-action-btn cremation-action-active" href="/calendario/{existing_delivery_id}?return_to={cycle_return_to}">{lucide("truck")}<span>Vedi riconsegna{delivery_label}</span></a>')
+                        actions.append(f'<a class="cremation-action-btn cremation-action-active" style="white-space:normal;text-align:left" title="Apri il dettaglio della riconsegna" href="/calendario/{existing_delivery_id}?return_to={cycle_return_to}">{lucide("truck")}<span>{esc(animal_row["animal_name"])+": " if delivery_label else ""}{esc(cycle_delivery_button_text(existing_delivery["start_at"],existing_delivery["all_day"],existing_delivery["zone"]))}</span></a>')
                     else:
                         actions.append(f'<a class="cremation-action-btn cremation-action-planned" href="/calendario/nuovo?linked_practice_id={animal_row["id"]}&return_to={cycle_return_to}">{lucide("truck")}<span>Fissa riconsegna{delivery_label}</span></a>')
                 actions.append(f'<button type="button" class="cremation-action-btn cremation-action-planned" onclick="cremationRevertComplete({cycle["id"]})">{lucide("undo-2")}<span>Annulla completamento</span></button>')
@@ -16027,10 +16022,10 @@ class App(BaseHTTPRequestHandler):
             delivery_event_by_practice={}
             if practice_ids:
                 marks6=','.join('?' for _ in practice_ids)
-                for erow in c.execute(f"""SELECT linked_practice_id,id FROM calendar_events
+                for erow in c.execute(f"""SELECT linked_practice_id,id,start_at,all_day,zone FROM calendar_events
                                           WHERE linked_practice_id IN ({marks6}) AND event_type IN ('Riconsegna','Riconsegna in sede')
                                             AND (deleted_at IS NULL OR deleted_at='') ORDER BY id""",tuple(practice_ids)):
-                    delivery_event_by_practice[erow["linked_practice_id"]]=erow["id"]
+                    delivery_event_by_practice[erow["linked_practice_id"]]=erow
 
         cycles_by_date={d:[] for d in week_dates}
         for cyc in cycles:
@@ -16344,10 +16339,11 @@ class App(BaseHTTPRequestHandler):
                         actions.append(f'<span class="cremation-completed-note">Completato alle {esc(cycle["actual_end"][11:16])} {lucide("check-circle")}</span>')
                     for animal_row in animals:
                         delivery_label=f' {esc(animal_row["animal_name"])}' if len(animals)>1 and animal_row["animal_name"] else ""
-                        existing_delivery_id=delivery_event_by_practice.get(animal_row["id"])
+                        existing_delivery=delivery_event_by_practice.get(animal_row["id"])
+                        existing_delivery_id=existing_delivery["id"] if existing_delivery else None
                         cycle_return_to=quote(self.path+('&' if '?' in self.path else '?')+f'open_cycle={cycle["id"]}',safe="")
                         if existing_delivery_id:
-                            actions.append(f'<a class="cremation-action-btn cremation-action-active" href="/calendario/{existing_delivery_id}?return_to={cycle_return_to}">{lucide("truck")}<span>Vedi riconsegna{delivery_label}</span></a>')
+                            actions.append(f'<a class="cremation-action-btn cremation-action-active" style="white-space:normal;text-align:left" title="Apri il dettaglio della riconsegna" href="/calendario/{existing_delivery_id}?return_to={cycle_return_to}">{lucide("truck")}<span>{esc(animal_row["animal_name"])+": " if delivery_label else ""}{esc(cycle_delivery_button_text(existing_delivery["start_at"],existing_delivery["all_day"],existing_delivery["zone"]))}</span></a>')
                         else:
                             actions.append(f'<a class="cremation-action-btn cremation-action-planned" href="/calendario/nuovo?linked_practice_id={animal_row["id"]}&return_to={cycle_return_to}">{lucide("truck")}<span>Fissa riconsegna{delivery_label}</span></a>')
                     actions.append(f'<button type="button" class="cremation-action-btn cremation-action-planned" onclick="cremationRevertComplete({cycle["id"]})">{lucide("undo-2")}<span>Annulla completamento</span></button>')
