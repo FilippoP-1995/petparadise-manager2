@@ -15741,6 +15741,16 @@ class App(BaseHTTPRequestHandler):
             else:
                 if len(animals)<2:
                     actions.append(add_animal_button_html(cycle["id"]))
+                # Richiesta esplicita dell'utente (11/12/2026): una riconsegna gia'
+                # fissata per un animale si vede anche se il ciclo non e' terminato
+                # (stesso tasto verde dei cicli completati; "Fissa riconsegna" resta
+                # solo a ciclo completato).
+                for animal_row in animals:
+                    existing_delivery=delivery_event_by_practice.get(dict(animal_row).get("id"))  # le prenotazioni non hanno id
+                    if not existing_delivery:continue
+                    cycle_return_to=quote(self.path+('&' if '?' in self.path else '?')+f'open_cycle={cycle["id"]}',safe="")
+                    name_prefix=esc(animal_row["animal_name"])+": " if len(animals)>1 and animal_row["animal_name"] else ""
+                    actions.append(f'<a class="cremation-action-btn cremation-action-active" style="white-space:normal;text-align:left" title="Apri il dettaglio della riconsegna" href="/calendario/{existing_delivery["id"]}?return_to={cycle_return_to}">{lucide("truck")}<span>{name_prefix}{esc(cycle_delivery_button_text(existing_delivery["start_at"],existing_delivery["all_day"],existing_delivery["zone"]))}</span></a>')
                 if status=="in_attesa":
                     try:
                         end_dt=datetime.combine(view_date,datetime.strptime(cycle["planned_end"],"%H:%M").time())
@@ -16353,6 +16363,16 @@ class App(BaseHTTPRequestHandler):
                 else:
                     if len(animals)<2:
                         actions.append(add_animal_button_html(cycle["id"]))
+                    # Richiesta esplicita dell'utente (11/12/2026): una riconsegna gia'
+                    # fissata per un animale si vede anche se il ciclo non e' terminato
+                    # (stesso tasto verde dei cicli completati; "Fissa riconsegna" resta
+                    # solo a ciclo completato).
+                    for animal_row in animals:
+                        existing_delivery=delivery_event_by_practice.get(dict(animal_row).get("id"))  # le prenotazioni non hanno id
+                        if not existing_delivery:continue
+                        cycle_return_to=quote(self.path+('&' if '?' in self.path else '?')+f'open_cycle={cycle["id"]}',safe="")
+                        name_prefix=esc(animal_row["animal_name"])+": " if len(animals)>1 and animal_row["animal_name"] else ""
+                        actions.append(f'<a class="cremation-action-btn cremation-action-active" style="white-space:normal;text-align:left" title="Apri il dettaglio della riconsegna" href="/calendario/{existing_delivery["id"]}?return_to={cycle_return_to}">{lucide("truck")}<span>{name_prefix}{esc(cycle_delivery_button_text(existing_delivery["start_at"],existing_delivery["all_day"],existing_delivery["zone"]))}</span></a>')
                     if status=="in_attesa":
                         try:
                             end_dt=datetime.combine(day_date,datetime.strptime(cycle["planned_end"],"%H:%M").time())

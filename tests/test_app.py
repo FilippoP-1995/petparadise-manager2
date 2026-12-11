@@ -3839,6 +3839,42 @@ class PetParadiseTests(unittest.TestCase):
             self.assertIn('>Fissa riconsegna Toby</span>', page)
             self.assertNotIn('Vedi riconsegna', page)
 
+    def test_cremation_fixed_delivery_button_shows_also_when_cycle_not_finished(self):
+        # Richiesta esplicita dell'utente (11/12/2026): la riconsegna gia'
+        # fissata per un animale si vede anche se il ciclo non e' terminato.
+        with app.db() as conn:
+            admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone(); stamp = app.now()
+            cycle_id = conn.execute(
+                "INSERT INTO cremation_cycles(cycle_date,status,planned_start,planned_end,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                ("2026-07-20", "in_attesa", "08:00", "09:30", stamp, stamp),
+            ).lastrowid
+            pids = []
+            for number, name in (("CR-ATT1", "Sam"), ("CR-ATT2", "Luna")):
+                pids.append(conn.execute(
+                    """INSERT INTO practices(practice_number,request_origin,destination_branch,status,service_type,
+                       pickup_date,created_at,updated_at,created_by,animal_name,cremation_cycle_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (number, "Privato", "Livorno", "Ritirato", "Cremazione singola", "2026-07-20", stamp, stamp,
+                     admin["id"], name, cycle_id),
+                ).lastrowid)
+            ev = conn.execute(
+                """INSERT INTO calendar_events(event_type,title,animal_name,linked_practice_id,operator_name,start_at,end_at,zone,event_status,created_by,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ("Riconsegna","RICONSEGNA SAM","Sam",pids[0],"Serena","2026-07-24T15:30:00","2026-07-24T16:00:00","Pisa","In programma",admin["id"],stamp,stamp),
+            ).lastrowid
+        for path in ("/programma-cremazioni?data=2026-07-20", "/programma-cremazioni?data=2026-07-20&vista=settimana"):
+            rendered = []
+            self.handler.path = path
+            self.handler.send_html = lambda content, *args: rendered.append(content)
+            self.handler.cremation_schedule(admin)
+            page = rendered[-1]
+            back = quote(path+f"&open_cycle={cycle_id}", safe="")
+            self.assertIn(f'href="/calendario/{ev}?return_to={back}">', page)
+            self.assertIn('>Sam: Ven 24/07 · 15:30 · Pisa</span>', page)
+            self.assertIn("Termina ciclo", page)
+            # ciclo non terminato: nessun "Fissa riconsegna"
+            self.assertNotIn("Fissa riconsegna", page)
+            self.assertNotIn(f"linked_practice_id={pids[1]}", page)
+
     def test_cycle_delivery_button_text_formats(self):
         self.assertEqual(app.cycle_delivery_button_text("2026-12-18T10:30:00", 0, "Livorno"), "Ven 18/12 · 10:30 · Livorno")
         self.assertEqual(app.cycle_delivery_button_text("2026-12-18T10:30", 0, ""), "Ven 18/12 · 10:30")
