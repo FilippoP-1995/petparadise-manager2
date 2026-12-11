@@ -5723,7 +5723,7 @@ class PetParadiseTests(unittest.TestCase):
         self.assertEqual(responses[-1][1], 409)
         self.assertFalse(responses[-1][0]["ok"])
 
-    def test_add_animal_modal_lists_any_non_consegnato_singola_not_already_in_a_cycle(self):
+    def test_add_animal_modal_lists_only_not_yet_cremated_singola_not_already_in_a_cycle(self):
         with app.db() as conn:
             admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
             stamp = app.now()
@@ -5738,6 +5738,9 @@ class PetParadiseTests(unittest.TestCase):
             collettiva_id = practice("CR-ADDCOLL", "Ritirato", "Cremazione collettiva", "Kira")
             other_status_id = practice("CR-ADDCREMATO", "Cremato", "Cremazione singola", "Argo")
             consegnato_id = practice("CR-ADDDELIV", "Consegnato", "Cremazione singola", "Zeus")
+            practice("CR-ADDDACONS", "Da consegnare", "Cremazione singola", "Doroty")
+            practice("CR-ADDRIT", "Ritirato", "Cremazione singola", "Milo")
+            practice("CR-ADDPROG", "In programma", "Cremazione singola", "Birba")
             already_in_cycle_id = practice("CR-ADDBUSY", "In programma", "Cremazione singola", "Tequila")
             cycle_id = conn.execute(
                 "INSERT INTO cremation_cycles(cycle_date,status,planned_start,planned_end,created_at,updated_at) VALUES(?,?,?,?,?,?)",
@@ -5753,10 +5756,24 @@ class PetParadiseTests(unittest.TestCase):
         modal_start = page.index('id="cremationAddAnimalList"')
         modal_end = page.index('id="cremationAddAnimalEmpty"')
         modal_html = page[modal_start:modal_end]
-        # solo cremazione singola, stato diverso da Consegnato, non gia' in un ciclo
+        # solo cremazione singola non ancora cremata, non gia' in un ciclo
+        # (richiesta esplicita dell'utente 11/12/2026: niente Cremato, Da
+        # consegnare, Consegnato)
         self.assertNotIn("Kira", modal_html)
-        self.assertIn("Argo", modal_html)
+        self.assertNotIn("Argo", modal_html)
+        self.assertNotIn("Doroty", modal_html)
         self.assertNotIn("Zeus", modal_html)
+        self.assertIn("Milo", modal_html)
+        self.assertIn("Birba", modal_html)
+        # stessa regola nella vista settimana
+        rendered = []
+        self.handler.path = "/programma-cremazioni?data=2026-07-22&vista=settimana"
+        self.handler.cremation_schedule(admin)
+        page = rendered[-1]
+        week_html = page[page.index('id="cremationAddAnimalList"'):page.index('id="cremationAddAnimalEmpty"')]
+        self.assertNotIn("Doroty", week_html)
+        self.assertNotIn("Argo", week_html)
+        self.assertIn("Milo", week_html)
         self.assertNotIn("Tequila", modal_html)
 
     def test_assigning_an_assisted_practice_to_a_cycle_sets_da_avvisare(self):

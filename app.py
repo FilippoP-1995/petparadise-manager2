@@ -15430,10 +15430,13 @@ class App(BaseHTTPRequestHandler):
                 AND service_type='Cremazione singola' AND cremation_cycle_id IS NULL
                 ORDER BY date(COALESCE(NULLIF(pickup_date,''),created_at)) ASC,id ASC""").fetchall()
             # elenco più ampio per il popup "Aggiungi animale al ciclo": ogni
-            # cremazione singola non ancora consegnata (Ritirato/In programma/
-            # Cremato/Da consegnare) e non già assegnata a un ciclo — mai le
+            # cremazione singola non ancora cremata (Da ritirare/Ritirato/In
+            # programma) e non già assegnata a un ciclo — mai le
             # cremazioni collettive, che non passano dai cicli di cremazione
-            assignable=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND status!='Consegnato'
+            # Richiesta esplicita dell'utente (11/12/2026): gli animali gia'
+            # Cremato, Da consegnare o Consegnato non si propongono piu', anche
+            # se non sono mai stati messi in un ciclo (es. Doroty CR-000029).
+            assignable=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND status NOT IN ('Cremato','Da consegnare','Consegnato')
                 AND service_type='Cremazione singola' AND cremation_cycle_id IS NULL
                 ORDER BY date(COALESCE(NULLIF(pickup_date,''),created_at)) ASC,id ASC""").fetchall()
             future_pickups=future_pickup_singola_rows(c,today_date.isoformat())
@@ -15974,10 +15977,13 @@ class App(BaseHTTPRequestHandler):
                 AND service_type='Cremazione singola' AND cremation_cycle_id IS NULL
                 ORDER BY date(COALESCE(NULLIF(pickup_date,''),created_at)) ASC,id ASC""").fetchall()
             # elenco più ampio per il popup "Aggiungi animale al ciclo": ogni
-            # cremazione singola non ancora consegnata (Ritirato/In programma/
-            # Cremato/Da consegnare) e non già assegnata a un ciclo — mai le
+            # cremazione singola non ancora cremata (Da ritirare/Ritirato/In
+            # programma) e non già assegnata a un ciclo — mai le
             # cremazioni collettive, che non passano dai cicli di cremazione
-            assignable=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND status!='Consegnato'
+            # Richiesta esplicita dell'utente (11/12/2026): gli animali gia'
+            # Cremato, Da consegnare o Consegnato non si propongono piu', anche
+            # se non sono mai stati messi in un ciclo (es. Doroty CR-000029).
+            assignable=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='') AND status NOT IN ('Cremato','Da consegnare','Consegnato')
                 AND service_type='Cremazione singola' AND cremation_cycle_id IS NULL
                 ORDER BY date(COALESCE(NULLIF(pickup_date,''),created_at)) ASC,id ASC""").fetchall()
             future_pickups=future_pickup_singola_rows(c,today_date.isoformat())
