@@ -21,7 +21,7 @@ from datetime import date, datetime, timedelta
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlencode, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 from zoneinfo import ZoneInfo
 
 from email_service import EmailConfigurationError, EmailDeliveryError, send_email
@@ -113,7 +113,7 @@ def calendar_color_settings(conn):
 
 from pdf_service import generate_ddt
 from notification_service import (
-    MUSE_MAX_RESULTS, muse_events, parse_muse_since, set_muse_practice_summary,
+    MUSE_MAX_RESULTS, muse_events, muse_safe_text, parse_muse_since, set_muse_practice_summary,
     NOTIFICATION_TYPES,
     emit_notification,
     ensure_notification_schema,
@@ -9966,50 +9966,74 @@ def muse_practice_summary(c,practice_id=None,payload=None):
     if not pid:return None
     p=c.execute("SELECT * FROM practices WHERE id=?",(int(pid),)).fetchone()
     if not p:return None
+    data=muse_practice_data(c,p,event_row)
+    lines=[f'Pratica: {data["numero"]}']
+    if data["cliente"]:lines.append(f'Cliente: {data["cliente"]}')
+    def animal_text(a):
+        return " · ".join(x for x in (a["nome"],a["specie"],a["peso"]) if x) if a else ""
+    if animal_text(data["animale"]):lines.append(f'Animale: {animal_text(data["animale"])}')
+    if animal_text(data.get("secondo_animale")):lines.append(f'Secondo animale: {animal_text(data["secondo_animale"])}')
+    if data["servizio"]:lines.append(f'Servizio: {data["servizio"]}')
+    for label,key in (("Ritiro","ritiro"),("Consegna","consegna")):
+        item=data[key]
+        if item:lines.append(f"{label}: "+" · ".join(x for x in (item["quando"],item["luogo"]) if x))
+    if data["stato"]:lines.append(f'Stato: {data["stato"]}')
+    pay=data["pagamento"]
+    lines.append(f'Pagamento: {money_it(pay["importo"])} {pay["circuito"]} · {pay["stato"]}' if pay["importo"] else f'Pagamento: {pay["stato"]}')
+    return data["numero"],"\n".join(lines)
+
+
+def muse_practice_data(c,p,event_row=None):
+    """Dati principali di una pratica per Muse (sola lettura): usati sia nel
+    testo delle notifiche sia da GET /api/muse/practices. Email e telefoni
+    vengono tolti dal chiamante (muse_safe_text / muse_clean)."""
     keys=p.keys()
     get=lambda k:str(p[k] or "").strip() if k in keys else ""
-    lines=[f'Pratica: {p["practice_number"]}']
     client=" ".join(x for x in (get("owner_first_name"),get("owner_last_name")) if x)
     company=get("owner_company")
     if company and company.lower() not in client.lower():client=f'{client} ({company})' if client else company
-    if client:lines.append(f"Cliente: {client}")
     def animal(name,species,weight):
-        parts=[x for x in (name,species) if x]
-        if weight:
-            w=weight if re.search(r"kg",weight,re.I) else f"{weight} kg"
-            parts.append(w)
-        return " · ".join(parts)
-    first=animal(get("animal_name"),get("species"),get("estimated_weight"))
-    if first:lines.append(f"Animale: {first}")
-    second=animal(get("animal2_name"),get("animal2_species"),get("animal2_weight"))
-    if second:lines.append(f"Secondo animale: {second}")
+        if not (name or species or weight):return None
+        if weight and not re.search(r"kg",weight,re.I):weight=f"{weight} kg"
+        return {"nome":name,"specie":species,"peso":weight}
     service=get("service_type")
-    if service:
-        lines.append("Servizio: "+("Singola" if "singola" in service.lower() else "Comune" if "collettiva" in service.lower() else service))
+    service_label=("Singola" if "singola" in service.lower() else "Comune" if "collettiva" in service.lower() else service)
     events=c.execute("""SELECT * FROM calendar_events WHERE linked_practice_id=? AND (deleted_at IS NULL OR deleted_at='')
                         ORDER BY start_at DESC,id DESC""",(p["id"],)).fetchall()
     pickup=next((e for e in events if str(e["event_type"] or "").startswith("Ritiro")),None)
     delivery=next((e for e in events if str(e["event_type"] or "").startswith("Riconsegna")),None)
     # l'evento della notifica (anche se annullato) ha la precedenza
-    if event_row and event_row["linked_practice_id"]==p["id"]:
+    if event_row is not None and event_row["linked_practice_id"]==p["id"]:
         kind=str(event_row["event_type"] or "")
         if kind.startswith("Ritiro"):pickup=event_row
         elif kind.startswith("Riconsegna"):delivery=event_row
-    if pickup:
-        place=muse_event_place(pickup)
-        lines.append(f'Ritiro: {muse_event_when(pickup["start_at"],pickup["all_day"])}'+(f" · {place}" if place else ""))
-    elif get("pickup_date") or get("pickup_address"):
-        lines.append("Ritiro: "+" · ".join(x for x in (date_it(get("pickup_date")),get("pickup_address")) if x))
-    if delivery:
-        place=muse_event_place(delivery)
-        lines.append(f'Consegna: {muse_event_when(delivery["start_at"],delivery["all_day"])}'+(f" · {place}" if place else ""))
-    status=get("status")
-    if status:lines.append(f"Stato: {status}")
+    def event_data(e):
+        return {"tipo":e["event_type"],"data":str(e["start_at"] or "")[:16] if not e["all_day"] else str(e["start_at"] or "")[:10],
+                "quando":muse_event_when(e["start_at"],e["all_day"]),"luogo":muse_event_place(e),"stato_evento":e["event_status"] or ""}
+    pickup_data=event_data(pickup) if pickup else None
+    if not pickup_data and (get("pickup_date") or get("pickup_address")):
+        pickup_data={"tipo":"Ritiro","data":get("pickup_date")[:10],"quando":date_it(get("pickup_date")),"luogo":get("pickup_address"),"stato_evento":""}
     total=effective_total(p)
-    payment_status=get("payment_status") or "Da saldare"
-    if total>0:lines.append(f"Pagamento: {money_it(total)} {payment_channel(p)} · {payment_status}")
-    else:lines.append(f"Pagamento: {payment_status}")
-    return p["practice_number"],"\n".join(lines)
+    return {
+        "numero":p["practice_number"],
+        "cliente":client,
+        "animale":animal(get("animal_name"),get("species"),get("estimated_weight")),
+        "secondo_animale":animal(get("animal2_name"),get("animal2_species"),get("animal2_weight")),
+        "servizio":service_label,
+        "ritiro":pickup_data,
+        "consegna":event_data(delivery) if delivery else None,
+        "stato":get("status"),
+        "pagamento":{"importo":round(total,2) if total>0 else None,"circuito":payment_channel(p),"stato":get("payment_status") or "Da saldare"},
+        "creata_il":get("created_at")[:19],
+    }
+
+
+def muse_clean(value):
+    """Toglie email e telefoni da ogni testo di una risposta per Muse."""
+    if isinstance(value,dict):return {k:muse_clean(v) for k,v in value.items()}
+    if isinstance(value,list):return [muse_clean(v) for v in value]
+    if isinstance(value,str):return muse_safe_text(value)
+    return value
 
 
 set_muse_practice_summary(muse_practice_summary)
@@ -11130,6 +11154,9 @@ class App(BaseHTTPRequestHandler):
         if path == "/cron/backup": return self.backup_cron()
         if path == "/webhook/whatsapp": return self.whatsapp_webhook_verify()
         if path == "/api/muse/notifications": return self.muse_notifications_api()
+        if path == "/api/muse/practices": return self.muse_practices_api()
+        match = re.fullmatch(r"/api/muse/practices/([^/]{1,40})", path)
+        if match: return self.muse_practices_api(unquote(match.group(1)))
         if path == "/manifest.json": return self.send_static(ASSETS / "manifest.json","application/manifest+json; charset=utf-8", "no-cache")
         if path == "/sw.js": return self.service_worker()
         static_assets={
@@ -21270,20 +21297,47 @@ class App(BaseHTTPRequestHandler):
             return False, f"secret errato ricevuto da {source}: lunghezza_ricevuta={len(provided)} lunghezza_attesa={len(secret)}"
         return True, f"secret corretto ricevuto da {source}"
 
+    def muse_authorized(self):
+        """Stessa protezione per tutti gli endpoint di Muse: header
+        "Authorization: Bearer <MUSE_API_KEY>". Se manca o e' errata invia
+        gia' la risposta (503/401) e restituisce False."""
+        secret=os.environ.get("MUSE_API_KEY","").strip()
+        if not secret:
+            self.send_json({"ok":False,"error":"Accesso per Muse non configurato"},503);return False
+        header=(self.headers.get("Authorization","") or "").strip()
+        provided=header[7:].strip() if header[:7].lower()=="bearer " else ""
+        if not provided or not hmac.compare_digest(provided.encode("utf-8"),secret.encode("utf-8")):
+            print("[MUSE] 401 chiave mancante o errata",flush=True)
+            self.send_json({"ok":False,"error":"Non autorizzato"},401);return False
+        return True
+
+    def muse_practices_api(self,number=None):
+        """GET /api/muse/practices/<numero> e GET /api/muse/practices?limit=20
+        (richiesta esplicita dell'utente, 12/12/2026): dati principali delle
+        pratiche per Muse, in sola lettura (solo SELECT), senza email e
+        telefoni. Le pratiche nel Cestino non compaiono."""
+        if not self.muse_authorized():return
+        with db() as c:
+            if number is not None:
+                row=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='')
+                                 AND upper(trim(practice_number))=upper(trim(?))""",(number,)).fetchone()
+                if not row:return self.send_json({"ok":False,"error":"Pratica non trovata"},404)
+                return self.send_json({"ok":True,"pratica":muse_clean(muse_practice_data(c,row))})
+            raw=((parse_qs(urlparse(self.path).query).get("limit") or ["20"])[0] or "20").strip()
+            if not raw.isdigit() or int(raw)<1:
+                return self.send_json({"ok":False,"error":"limit deve essere un numero da 1 a 100"},400)
+            limit=min(int(raw),100)
+            rows=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='')
+                              ORDER BY created_at DESC,id DESC LIMIT ?""",(limit,)).fetchall()
+            return self.send_json({"ok":True,"pratiche":[muse_clean(muse_practice_data(c,row)) for row in rows]})
+
     def muse_notifications_api(self):
         """GET /api/muse/notifications?since=<data>&after_id=<id>: notifiche
         nuove in JSON per Muse, l'assistente personale dell'utente (richiesta
         esplicita, 12/12/2026). Accesso solo con l'header
         "Authorization: Bearer <MUSE_API_KEY>"; mai la chiave nell'URL, che
         finirebbe nei log. Nessuna sessione del gestionale."""
-        secret=os.environ.get("MUSE_API_KEY","").strip()
-        if not secret:
-            return self.send_json({"ok":False,"error":"Accesso per Muse non configurato"},503)
-        header=(self.headers.get("Authorization","") or "").strip()
-        provided=header[7:].strip() if header[:7].lower()=="bearer " else ""
-        if not provided or not hmac.compare_digest(provided.encode("utf-8"),secret.encode("utf-8")):
-            print("[MUSE] 401 chiave mancante o errata",flush=True)
-            return self.send_json({"ok":False,"error":"Non autorizzato"},401)
+        if not self.muse_authorized():return
         qs=parse_qs(urlparse(self.path).query)
         since=parse_muse_since((qs.get("since") or [""])[0])
         after_raw=((qs.get("after_id") or ["0"])[0] or "0").strip()

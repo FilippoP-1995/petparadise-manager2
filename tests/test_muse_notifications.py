@@ -140,8 +140,86 @@ class MuseNotificationTests(unittest.TestCase):
         item = self.call()[1]["notifiche"][0]
         self.assertEqual((item["testo"], item["pratica"]), ("Doroty", "CR-000029"))
 
+    def get_practices(self, path, auth="Bearer chiave-di-prova"):
+        self.handler.path = path
+        self.handler.headers = {"Authorization": auth} if auth else {}
+        number = path.split("/api/muse/practices/", 1)[1] if "/api/muse/practices/" in path else None
+        with patch.dict(os.environ, {"MUSE_API_KEY": "chiave-di-prova"}):
+            self.handler.muse_practices_api(number)
+        return self.responses[-1]
+
+    def snapshot(self):
+        with app.db() as conn:
+            return [list(map(tuple, conn.execute(f"SELECT * FROM {t} ORDER BY id").fetchall()))
+                    for t in ("practices", "calendar_events", "practice_history", "muse_notification_events")]
+
+    def test_practice_endpoint_returns_main_data_without_contacts_and_changes_nothing(self):
+        # Richiesta esplicita dell'utente (12/12/2026): GET
+        # /api/muse/practices/<numero> in sola lettura.
+        self.full_practice()
+        with app.db() as conn:
+            conn.execute("UPDATE practices SET owner_company='Studio tel 0586 123456' WHERE id=?", (self.pid,))
+        before = self.snapshot()
+        status, body = self.get_practices("/api/muse/practices/cr-000029")
+        self.assertEqual(status, 200)
+        p = body["pratica"]
+        self.assertEqual(p["numero"], "CR-000029")
+        self.assertEqual(p["cliente"], "Luca Langella (Studio tel [telefono])")
+        self.assertEqual(p["animale"], {"nome": "Doroty", "specie": "Cane", "peso": "14 kg"})
+        self.assertIsNone(p["secondo_animale"])
+        self.assertEqual(p["servizio"], "Singola")
+        self.assertEqual(p["ritiro"]["data"], "2026-12-10T10:00")
+        with app.db() as conn:
+            conn.execute("UPDATE calendar_events SET all_day=1 WHERE event_type='Riconsegna in sede'")
+        self.assertEqual(self.get_practices("/api/muse/practices/CR-000029")[1]["pratica"]["consegna"]["data"], "2026-12-18")
+        with app.db() as conn:
+            conn.execute("UPDATE calendar_events SET all_day=0 WHERE event_type='Riconsegna in sede'")
+        before = self.snapshot()
+        self.assertEqual(p["ritiro"]["quando"], "Gio 10/12/2026 10:00")
+        self.assertEqual(p["ritiro"]["luogo"], "Via Piero Ciampi 5, Collesalvetti tel [telefono] (zona Livorno)")
+        self.assertEqual(p["consegna"]["tipo"], "Riconsegna in sede")
+        self.assertEqual(p["consegna"]["luogo"], "in sede Livorno")
+        self.assertEqual(p["stato"], "Da consegnare")
+        self.assertEqual(p["pagamento"], {"importo": 140.0, "circuito": "D", "stato": "Acconto"})
+        dump = repr(body)
+        for secret in ("3296576954", "123456", "example.com", "luca@"):
+            self.assertNotIn(secret, dump)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_practice_endpoint_not_found_trash_and_auth(self):
+        self.assertEqual(self.get_practices("/api/muse/practices/CR-999999")[0], 404)
+        with app.db() as conn:
+            conn.execute("UPDATE practices SET deleted_at=? WHERE id=?", (app.now(), self.pid))
+        self.assertEqual(self.get_practices("/api/muse/practices/CR-000029")[0], 404)
+        self.assertEqual(self.get_practices("/api/muse/practices/CR-000029", auth=None)[0], 401)
+        self.assertEqual(self.get_practices("/api/muse/practices?limit=5", auth="Bearer no")[0], 401)
+
+    def test_recent_practices_endpoint(self):
+        stamp = app.now()
+        with app.db() as conn:
+            for n in range(2, 6):
+                conn.execute("""INSERT INTO practices(practice_number,request_origin,destination_branch,status,created_at,updated_at,created_by,animal_name)
+                                VALUES(?,?,?,?,?,?,?,?)""", (f"CR-00003{n}", "Privato", "Livorno", "Ritirato", f"2026-12-1{n}T09:00:00", stamp, self.admin["id"], f"Animale {n}"))
+            conn.execute("UPDATE practices SET deleted_at=? WHERE practice_number='CR-000035'", (stamp,))
+        before = self.snapshot()
+        status, body = self.get_practices("/api/muse/practices?limit=2")
+        self.assertEqual(status, 200)
+        self.assertEqual([p["numero"] for p in body["pratiche"]], ["CR-000034", "CR-000033"])
+        status, body = self.get_practices("/api/muse/practices")
+        self.assertEqual(len(body["pratiche"]), 4)  # default 20, senza quella nel Cestino
+        self.assertEqual(self.get_practices("/api/muse/practices?limit=0")[0], 400)
+        self.assertEqual(self.get_practices("/api/muse/practices?limit=abc")[0], 400)
+        self.assertEqual(len(self.get_practices("/api/muse/practices?limit=500")[1]["pratiche"]), 4)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_practice_routes_are_before_login(self):
+        source = Path(app.__file__).read_text(encoding="utf-8")
+        login = source.index('if path == "/login": return self.login_page()')
+        self.assertLess(source.index('if path == "/api/muse/practices": return self.muse_practices_api()'), login)
+        self.assertLess(source.index('match = re.fullmatch(r"/api/muse/practices/([^/]{1,40})", path)'), login)
+
     def test_phones_and_emails_are_removed_from_the_text(self):
-        self.emit("practice_created", "Nuova pratica", "Rex • Luca Rossi 329 657 6954 • luca.rossi@example.com • +39 0586 123456 • chiamare 3331234567, grazie • € 1.250,00 • CR-000029 11/12/2026 10:30")
+        self.emit("practice_created", "Nuova pratica", "Rex • Luca Rossi 329 657 6954 • luca.rossi@example.com • +39 0586 123456 • chiamare 3331234567, grazie • ritiro 2026-12-12 o 12.12.2026 • € 1.250,00 • CR-000029 11/12/2026 10:30")
         text = self.call()[1]["notifiche"][0]["testo"]
         self.assertNotIn("6954", text)
         self.assertNotIn("example.com", text)
@@ -149,7 +227,7 @@ class MuseNotificationTests(unittest.TestCase):
         self.assertNotIn("3331234567", text)
         self.assertIn("[telefono]", text)
         self.assertIn("[email]", text)
-        for kept in ("Rex", "Luca Rossi", "€ 1.250,00", "CR-000029", "11/12/2026 10:30"):
+        for kept in ("2026-12-12", "12.12.2026", "Rex", "Luca Rossi", "€ 1.250,00", "CR-000029", "11/12/2026 10:30"):
             self.assertIn(kept, text)
 
     def test_access_requires_the_secret_key_in_the_authorization_header(self):

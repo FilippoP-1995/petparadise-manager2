@@ -300,6 +300,9 @@ _MUSE_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 # Numeri di telefono: almeno 8 cifre (con eventuale +, spazi, punti o
 # trattini). Non tocca importi ("€ 150,00"), date, orari ne' numeri pratica
 # ("CR-000029", 6 cifre).
+# Date scritte con separatori ("2026-12-12", "12.12.2026", "12-12-2026"):
+# hanno 8 cifre come un telefono ma vanno lasciate.
+_MUSE_DATE_RE = re.compile(r"\d{4}[-.]\d{1,2}[-.]\d{1,2}|\d{1,2}[-.]\d{1,2}[-.]\d{4}")
 _MUSE_PHONE_RE = re.compile(r"(?<![\w\-/.,])\+?\d(?:[ .\-]?\d){7,}(?![\w/])")
 
 
@@ -307,7 +310,7 @@ def muse_safe_text(value) -> str:
     """Testo della notifica come nel gestionale, ma senza email e numeri di
     telefono (richiesta dell'utente: non esporre a Muse piu' del necessario)."""
     text = _MUSE_EMAIL_RE.sub("[email]", str(value or ""))
-    return _MUSE_PHONE_RE.sub("[telefono]", text).strip()
+    return _MUSE_PHONE_RE.sub(lambda m: m.group(0) if _MUSE_DATE_RE.fullmatch(m.group(0)) else "[telefono]", text).strip()
 
 
 # Funzione che riassume i dati della pratica collegata a una notifica per
