@@ -62,11 +62,83 @@ class MuseNotificationTests(unittest.TestCase):
         self.assertEqual(first["tipo"], "payment_received")
         self.assertEqual(first["categoria"], "Pagamento ricevuto")
         self.assertEqual(first["titolo"], "Pagamento ricevuto")
-        self.assertEqual(first["testo"], "Giulia Bianchi • W • € 150,00")
+        self.assertTrue(first["testo"].startswith("Giulia Bianchi • W • € 150,00\n\nPratica: CR-000029\n"))
+        self.assertEqual(items[1]["testo"], "Mario Rossi • D • € 90,00")
         self.assertEqual(first["pratica"], "CR-000029")
         self.assertIsNone(items[1]["pratica"])
         self.assertEqual(set(first), {"id", "tipo", "categoria", "priorita", "titolo", "testo", "pratica", "data"})
         self.assertEqual(body["ultimo_id"], items[1]["id"])
+
+    def full_practice(self):
+        stamp = app.now()
+        with app.db() as conn:
+            conn.execute("""UPDATE practices SET owner_first_name='Luca',owner_last_name='Langella',owner_phone='3296576954',
+                            owner_email='luca@example.com',species='Cane',estimated_weight='14',service_type='Cremazione singola',
+                            status='Da consegnare',payment_status='Acconto',total_text='140',pickup_date='2026-12-10',
+                            pickup_address='Via Piero Ciampi 5, Collesalvetti' WHERE id=?""", (self.pid,))
+            pickup = conn.execute(
+                """INSERT INTO calendar_events(event_type,title,animal_name,linked_practice_id,start_at,end_at,address,zone,event_status,created_by,created_at,updated_at)
+                   VALUES('Ritiro','RITIRO DOROTY','Doroty',?,'2026-12-10T10:00:00','2026-12-10T10:30:00','Via Piero Ciampi 5, Collesalvetti tel 3296576954','Livorno','Ritirato',?,?,?)""",
+                (self.pid, self.admin["id"], stamp, stamp)).lastrowid
+            delivery = conn.execute(
+                """INSERT INTO calendar_events(event_type,title,animal_name,linked_practice_id,start_at,end_at,destination_site,event_status,created_by,created_at,updated_at)
+                   VALUES('Riconsegna in sede','RICONSEGNA DOROTY','Doroty',?,'2026-12-18T15:30:00','2026-12-18T16:00:00','Livorno','In programma',?,?,?)""",
+                (self.pid, self.admin["id"], stamp, stamp)).lastrowid
+        return pickup, delivery
+
+    def test_practice_notifications_carry_the_main_practice_data(self):
+        # Richiesta esplicita dell'utente (12/12/2026): per ogni notifica
+        # collegata a una pratica (creazione, cambi di stato, pagamenti,
+        # calendario) il testo per Muse riporta i dati principali.
+        pickup, delivery = self.full_practice()
+        self.emit("practice_delivered", "Pratica consegnata", "Doroty • Luca Langella", self.pid)
+        with app.db() as conn:
+            # evento del calendario: nessun practice_id, solo l'URL dell'evento
+            ns.emit_notification(conn, "calendar_event_updated", "Evento modificato", "RICONSEGNA DOROTY",
+                                 actor_user_id=self.admin["id"], payload={"url": f"/calendario/{delivery}"})
+            ns.emit_notification(conn, "payment_received", "Pagamento ricevuto", "Luca Langella • D • € 140,00",
+                                 actor_user_id=self.admin["id"], payload={"url": f"/pratiche/{self.pid}"})
+        expected = [
+            "Pratica: CR-000029",
+            "Cliente: Luca Langella",
+            "Animale: Doroty · Cane · 14 kg",
+            "Servizio: Singola",
+            "Ritiro: Gio 10/12/2026 10:00 · Via Piero Ciampi 5, Collesalvetti tel [telefono] (zona Livorno)",
+            "Consegna: Ven 18/12/2026 15:30 · in sede Livorno",
+            "Stato: Da consegnare",
+            "Pagamento: € 140,00 D · Acconto",
+        ]
+        items = self.call()[1]["notifiche"]
+        self.assertEqual(len(items), 3)
+        for item in items:
+            self.assertEqual(item["pratica"], "CR-000029")
+            details = item["testo"].split("\n\n", 1)[1].split("\n")
+            self.assertEqual(details, expected)
+            self.assertNotIn("3296576954", item["testo"])
+            self.assertNotIn("example.com", item["testo"])
+        self.assertTrue(items[1]["testo"].startswith("RICONSEGNA DOROTY\n\n"))
+
+    def test_calendar_event_without_practice_and_missing_data_are_left_out(self):
+        stamp = app.now()
+        with app.db() as conn:
+            event = conn.execute(
+                """INSERT INTO calendar_events(event_type,title,start_at,end_at,event_status,created_by,created_at,updated_at)
+                   VALUES('Ritiro','RITIRO SENZA PRATICA','2026-12-10T10:00:00','2026-12-10T10:30:00','In programma',?,?,?)""",
+                (self.admin["id"], stamp, stamp)).lastrowid
+            ns.emit_notification(conn, "calendar_event_created", "Nuovo evento", "RITIRO SENZA PRATICA",
+                                 actor_user_id=self.admin["id"], payload={"url": f"/calendario/{event}"})
+        self.emit("practice_created", "Nuova pratica", "Doroty", self.pid)
+        first, second = self.call()[1]["notifiche"]
+        self.assertEqual(first["testo"], "RITIRO SENZA PRATICA")
+        self.assertIsNone(first["pratica"])
+        # pratica con pochi dati: solo le righe presenti
+        self.assertEqual(second["testo"], "Doroty\n\nPratica: CR-000029\nAnimale: Doroty\nStato: Ritirato\nPagamento: Da saldare")
+
+    def test_a_broken_summary_never_blocks_the_notification(self):
+        with patch.object(ns, "_MUSE_PRACTICE_SUMMARY", side_effect=RuntimeError("boom")):
+            self.emit("practice_created", "Nuova pratica", "Doroty", self.pid)
+        item = self.call()[1]["notifiche"][0]
+        self.assertEqual((item["testo"], item["pratica"]), ("Doroty", "CR-000029"))
 
     def test_phones_and_emails_are_removed_from_the_text(self):
         self.emit("practice_created", "Nuova pratica", "Rex • Luca Rossi 329 657 6954 • luca.rossi@example.com • +39 0586 123456 • chiamare 3331234567, grazie • € 1.250,00 • CR-000029 11/12/2026 10:30")

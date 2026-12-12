@@ -310,13 +310,39 @@ def muse_safe_text(value) -> str:
     return _MUSE_PHONE_RE.sub("[telefono]", text).strip()
 
 
-def record_muse_event(conn, notification_type, title, text, practice_id=None) -> int | None:
+# Funzione che riassume i dati della pratica collegata a una notifica per
+# Muse (impostata da app.py con set_muse_practice_summary, che ha tutti gli
+# helper di prezzi/stati): (conn, practice_id, payload) ->
+# (numero_pratica, testo_riepilogo) oppure None.
+_MUSE_PRACTICE_SUMMARY = None
+
+
+def set_muse_practice_summary(function) -> None:
+    global _MUSE_PRACTICE_SUMMARY
+    _MUSE_PRACTICE_SUMMARY = function
+
+
+def record_muse_event(conn, notification_type, title, text, practice_id=None, payload=None) -> int | None:
     """Una riga nel registro per Muse per ogni notifica emessa, prima e
-    indipendentemente dalle preferenze dei singoli utenti. Un errore qui non
-    deve mai bloccare la notifica vera."""
+    indipendentemente dalle preferenze dei singoli utenti. Se la notifica e'
+    collegata a una pratica (direttamente o tramite un evento del calendario)
+    il testo viene arricchito con i dati principali della pratica (richiesta
+    esplicita dell'utente, 12/12/2026). Un errore qui non deve mai bloccare
+    la notifica vera."""
     try:
         practice_number = ""
-        if practice_id:
+        full_text = str(text or "")
+        summary = None
+        if _MUSE_PRACTICE_SUMMARY is not None:
+            try:  # solo letture: un errore lascia il testo originale
+                summary = _MUSE_PRACTICE_SUMMARY(conn, practice_id, dict(payload or {}))
+            except Exception:
+                summary = None
+        if summary:
+            practice_number, details = summary
+            if details:
+                full_text = f"{full_text}\n\n{details}" if full_text.strip() else details
+        elif practice_id:
             row = conn.execute("SELECT practice_number FROM practices WHERE id=?", (practice_id,)).fetchone()
             practice_number = (row[0] if row else "") or ""
         now_value = _rome_now()
@@ -324,7 +350,7 @@ def record_muse_event(conn, notification_type, title, text, practice_id=None) ->
             """INSERT INTO muse_notification_events(type,priority,title,text,practice_number,created_at)
                VALUES(?,?,?,?,?,?)""",
             (notification_type, notification_priority(notification_type), muse_safe_text(title),
-             muse_safe_text(text), practice_number, now_value.isoformat(timespec="seconds")),
+             muse_safe_text(full_text), practice_number or "", now_value.isoformat(timespec="seconds")),
         )
         cutoff = (now_value - timedelta(days=MUSE_RETENTION_DAYS)).isoformat(timespec="seconds")
         conn.execute("DELETE FROM muse_notification_events WHERE created_at<?", (cutoff,))
@@ -413,7 +439,7 @@ def emit_notification(
     """
     if notification_type not in NOTIFICATION_TYPES:
         raise ValueError(f"Tipo notifica non registrato: {notification_type}")
-    record_muse_event(conn, notification_type, title, text, practice_id)
+    record_muse_event(conn, notification_type, title, text, practice_id, payload)
     payload = dict(payload or {})
     if practice_id:
         payload.setdefault("url", f"/pratiche/{practice_id}")

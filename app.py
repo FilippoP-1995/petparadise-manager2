@@ -113,7 +113,7 @@ def calendar_color_settings(conn):
 
 from pdf_service import generate_ddt
 from notification_service import (
-    MUSE_MAX_RESULTS, muse_events, parse_muse_since,
+    MUSE_MAX_RESULTS, muse_events, parse_muse_since, set_muse_practice_summary,
     NOTIFICATION_TYPES,
     emit_notification,
     ensure_notification_schema,
@@ -9916,6 +9916,103 @@ def uses_total_d(practice):
 
 def payment_channel(practice):
     return "D" if uses_total_d(practice) else "W"
+
+
+MUSE_WEEKDAYS=("Lun","Mar","Mer","Gio","Ven","Sab","Dom")
+
+
+def muse_event_when(start_at,all_day=0):
+    raw=str(start_at or "").strip()
+    try:
+        moment=datetime.fromisoformat(raw.replace(" ","T")) if len(raw)>10 else datetime.fromisoformat(raw[:10])
+    except ValueError:
+        return raw
+    text=f'{MUSE_WEEKDAYS[moment.weekday()]} {moment.strftime("%d/%m/%Y")}'
+    return text if all_day or len(raw)<=10 else f'{text} {moment.strftime("%H:%M")}'
+
+
+def muse_event_place(event):
+    keys=event.keys()
+    get=lambda k:str(event[k] or "").strip() if k in keys else ""
+    if get("event_type").endswith("in sede"):
+        return f'in sede {get("destination_site")}'.strip()
+    parts=[get("venue_name"),get("address")]
+    place=" · ".join(p for p in parts if p)
+    zone=get("zone")
+    if zone and zone!=DELIVERY_ZONE_UNDECIDED:
+        place=f'{place} (zona {zone})' if place else f'zona {zone}'
+    return place
+
+
+def muse_practice_summary(c,practice_id=None,payload=None):
+    """Dati principali della pratica collegata a una notifica, per il testo
+    che legge Muse (richiesta esplicita dell'utente, 12/12/2026): numero,
+    cliente, animale (nome, specie, peso), servizio, ritiro e consegna con
+    luogo, data e ora, stato, importo e stato del pagamento. La pratica si
+    trova dal practice_id della notifica, dall'URL /pratiche/<id> o da un
+    evento del calendario collegato (/calendario/<id>). Email e telefoni
+    vengono tolti dopo, da muse_safe_text."""
+    payload=payload or {}
+    url=str(payload.get("url") or "")
+    event_row=None
+    pid=practice_id or payload.get("practice_id")
+    if not pid:
+        match=re.match(r"/pratiche/(\d+)",url)
+        if match:pid=int(match.group(1))
+    match=re.match(r"/calendario/(\d+)",url)
+    if match:
+        event_row=c.execute("SELECT * FROM calendar_events WHERE id=?",(int(match.group(1)),)).fetchone()
+        if not pid and event_row and event_row["linked_practice_id"]:pid=event_row["linked_practice_id"]
+    if not pid:return None
+    p=c.execute("SELECT * FROM practices WHERE id=?",(int(pid),)).fetchone()
+    if not p:return None
+    keys=p.keys()
+    get=lambda k:str(p[k] or "").strip() if k in keys else ""
+    lines=[f'Pratica: {p["practice_number"]}']
+    client=" ".join(x for x in (get("owner_first_name"),get("owner_last_name")) if x)
+    company=get("owner_company")
+    if company and company.lower() not in client.lower():client=f'{client} ({company})' if client else company
+    if client:lines.append(f"Cliente: {client}")
+    def animal(name,species,weight):
+        parts=[x for x in (name,species) if x]
+        if weight:
+            w=weight if re.search(r"kg",weight,re.I) else f"{weight} kg"
+            parts.append(w)
+        return " · ".join(parts)
+    first=animal(get("animal_name"),get("species"),get("estimated_weight"))
+    if first:lines.append(f"Animale: {first}")
+    second=animal(get("animal2_name"),get("animal2_species"),get("animal2_weight"))
+    if second:lines.append(f"Secondo animale: {second}")
+    service=get("service_type")
+    if service:
+        lines.append("Servizio: "+("Singola" if "singola" in service.lower() else "Comune" if "collettiva" in service.lower() else service))
+    events=c.execute("""SELECT * FROM calendar_events WHERE linked_practice_id=? AND (deleted_at IS NULL OR deleted_at='')
+                        ORDER BY start_at DESC,id DESC""",(p["id"],)).fetchall()
+    pickup=next((e for e in events if str(e["event_type"] or "").startswith("Ritiro")),None)
+    delivery=next((e for e in events if str(e["event_type"] or "").startswith("Riconsegna")),None)
+    # l'evento della notifica (anche se annullato) ha la precedenza
+    if event_row and event_row["linked_practice_id"]==p["id"]:
+        kind=str(event_row["event_type"] or "")
+        if kind.startswith("Ritiro"):pickup=event_row
+        elif kind.startswith("Riconsegna"):delivery=event_row
+    if pickup:
+        place=muse_event_place(pickup)
+        lines.append(f'Ritiro: {muse_event_when(pickup["start_at"],pickup["all_day"])}'+(f" · {place}" if place else ""))
+    elif get("pickup_date") or get("pickup_address"):
+        lines.append("Ritiro: "+" · ".join(x for x in (date_it(get("pickup_date")),get("pickup_address")) if x))
+    if delivery:
+        place=muse_event_place(delivery)
+        lines.append(f'Consegna: {muse_event_when(delivery["start_at"],delivery["all_day"])}'+(f" · {place}" if place else ""))
+    status=get("status")
+    if status:lines.append(f"Stato: {status}")
+    total=effective_total(p)
+    payment_status=get("payment_status") or "Da saldare"
+    if total>0:lines.append(f"Pagamento: {money_it(total)} {payment_channel(p)} · {payment_status}")
+    else:lines.append(f"Pagamento: {payment_status}")
+    return p["practice_number"],"\n".join(lines)
+
+
+set_muse_practice_summary(muse_practice_summary)
 
 
 def channel_deposit(practice):
