@@ -180,7 +180,8 @@ class MuseNotificationTests(unittest.TestCase):
         self.assertEqual(p["consegna"]["tipo"], "Riconsegna in sede")
         self.assertEqual(p["consegna"]["luogo"], "in sede Livorno")
         self.assertEqual(p["stato"], "Da consegnare")
-        self.assertEqual(p["pagamento"], {"importo": 140.0, "circuito": "D", "stato": "Acconto"})
+        self.assertEqual(p["pagamento"], {"importo": 140.0, "circuito": "D", "stato": "Acconto",
+                                          "acconto": 0.0, "incassato": 0.0, "residuo": 140.0})
         dump = repr(body)
         for secret in ("3296576954", "123456", "example.com", "luca@"):
             self.assertNotIn(secret, dump)
@@ -209,13 +210,94 @@ class MuseNotificationTests(unittest.TestCase):
         self.assertEqual(len(body["pratiche"]), 4)  # default 20, senza quella nel Cestino
         self.assertEqual(self.get_practices("/api/muse/practices?limit=0")[0], 400)
         self.assertEqual(self.get_practices("/api/muse/practices?limit=abc")[0], 400)
-        self.assertEqual(len(self.get_practices("/api/muse/practices?limit=500")[1]["pratiche"]), 4)
+        self.assertEqual(self.get_practices("/api/muse/practices?limit=500")[0], 400)
+        self.assertEqual(len(self.get_practices("/api/muse/practices?limit=100")[1]["pratiche"]), 4)
+        self.assertEqual(self.snapshot(), before)
+
+    def economic_practices(self):
+        # (numero, circuito, stato pagamento, totale, acconto)
+        stamp = app.now()
+        data = [("CR-000101", "W", "Da saldare", "200", ""), ("CR-000102", "W", "Acconto", "300", "100"),
+                ("CR-000103", "W", "Pagato", "150", ""), ("CR-000104", "D", "Da saldare", "120", ""),
+                ("CR-000105", "D", "Acconto", "400", "150"), ("CR-000106", "D", "Acconto", "80", "30")]
+        with app.db() as conn:
+            conn.execute("DELETE FROM practices")
+            for n, (number, channel, status, total, deposit) in enumerate(data):
+                conn.execute(
+                    """INSERT INTO practices(practice_number,request_origin,destination_branch,status,created_at,updated_at,created_by,
+                       animal_name,payment_status,price_cremation,total_text,deposit,deposit_final) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (number, "Privato", "Livorno", "Ritirato", f"2026-12-0{n+1}T09:00:00", stamp, self.admin["id"], "Rex", status,
+                     total if channel == "W" else "", total if channel == "D" else "",
+                     deposit if channel == "W" else "", deposit if channel == "D" else ""))
+
+    def test_pagination_with_total_lets_muse_read_every_practice(self):
+        self.economic_practices()
+        seen, offset = [], 0
+        while True:
+            body = self.get_practices(f"/api/muse/practices?limit=4&offset={offset}")[1]
+            self.assertEqual(body["totale"], 6)
+            seen += [p["numero"] for p in body["pratiche"]]
+            if not body["altre_disponibili"]:
+                break
+            offset += 4
+        self.assertEqual(seen, ["CR-000106", "CR-000105", "CR-000104", "CR-000103", "CR-000102", "CR-000101"])
+        body = self.get_practices("/api/muse/practices?limit=4&offset=10")[1]
+        self.assertEqual((body["totale"], body["pratiche"], body["altre_disponibili"]), (6, [], False))
+        self.assertEqual(self.get_practices("/api/muse/practices?offset=-1")[0], 400)
+
+    def test_filters_and_deposit_and_remaining(self):
+        self.economic_practices()
+        before = self.snapshot()
+        body = self.get_practices("/api/muse/practices?circuito=d&stato_pagamento=acconto")[1]
+        self.assertEqual(body["totale"], 2)
+        self.assertEqual(body["filtri"], {"circuito": "D", "stato_pagamento": "Acconto"})
+        by_number = {p["numero"]: p["pagamento"] for p in body["pratiche"]}
+        self.assertEqual(by_number["CR-000105"], {"importo": 400.0, "circuito": "D", "stato": "Acconto",
+                                                  "acconto": 150.0, "incassato": 150.0, "residuo": 250.0})
+        self.assertEqual(by_number["CR-000106"]["residuo"], 50.0)
+        self.assertEqual(self.get_practices("/api/muse/practices?circuito=W")[1]["totale"], 3)
+        self.assertEqual(self.get_practices("/api/muse/practices?stato_pagamento=Da%20saldare")[1]["totale"], 2)
+        self.assertEqual(self.get_practices("/api/muse/practices?stato_pagamento=Da+saldare")[1]["totale"], 2)
+        paid = self.get_practices("/api/muse/practices?stato_pagamento=Pagato")[1]["pratiche"][0]["pagamento"]
+        self.assertEqual((paid["incassato"], paid["residuo"]), (150.0, 0.0))
+        self.assertEqual(self.get_practices("/api/muse/practices?circuito=X")[0], 400)
+        self.assertEqual(self.get_practices("/api/muse/practices?stato_pagamento=Boh")[0], 400)
+        self.assertEqual(self.snapshot(), before)
+
+    def call_summary(self, query="", auth="Bearer chiave-di-prova"):
+        self.handler.path = "/api/muse/practices/summary" + query
+        self.handler.headers = {"Authorization": auth} if auth else {}
+        with patch.dict(os.environ, {"MUSE_API_KEY": "chiave-di-prova"}):
+            self.handler.muse_practices_summary_api()
+        return self.responses[-1]
+
+    def test_summary_groups_by_channel_and_payment_status(self):
+        self.economic_practices()
+        before = self.snapshot()
+        status, body = self.call_summary()
+        self.assertEqual(status, 200)
+        groups = {(g["circuito"], g["stato_pagamento"]): g for g in body["gruppi"]}
+        self.assertEqual(groups[("D", "Acconto")], {"circuito": "D", "stato_pagamento": "Acconto", "pratiche": 2,
+                                                    "importo": 480.0, "incassato": 180.0, "residuo": 300.0})
+        self.assertEqual(groups[("W", "Pagato")]["residuo"], 0.0)
+        self.assertEqual(groups[("W", "Acconto")]["residuo"], 200.0)
+        self.assertEqual([(g["circuito"], g["stato_pagamento"]) for g in body["gruppi"]],
+                         [("W", "Da saldare"), ("W", "Acconto"), ("W", "Pagato"), ("D", "Da saldare"), ("D", "Acconto")])
+        channels = {c["circuito"]: c for c in body["per_circuito"]}
+        self.assertEqual((channels["W"]["pratiche"], channels["W"]["residuo"]), (3, 400.0))
+        self.assertEqual((channels["D"]["pratiche"], channels["D"]["residuo"]), (3, 420.0))
+        self.assertEqual(body["totale"], {"pratiche": 6, "importo": 1250.0, "incassato": 430.0, "residuo": 820.0})
+        self.assertEqual(self.call_summary("?circuito=W")[1]["totale"]["pratiche"], 3)
+        self.assertEqual(self.call_summary(auth=None)[0], 401)
+        self.assertEqual(self.call_summary("?circuito=Z")[0], 400)
         self.assertEqual(self.snapshot(), before)
 
     def test_practice_routes_are_before_login(self):
         source = Path(app.__file__).read_text(encoding="utf-8")
         login = source.index('if path == "/login": return self.login_page()')
         self.assertLess(source.index('if path == "/api/muse/practices": return self.muse_practices_api()'), login)
+        self.assertLess(source.index('if path == "/api/muse/practices/summary": return self.muse_practices_summary_api()'),
+                        source.index('match = re.fullmatch(r"/api/muse/practices/([^/]{1,40})", path)'))
         self.assertLess(source.index('match = re.fullmatch(r"/api/muse/practices/([^/]{1,40})", path)'), login)
 
     def test_phones_and_emails_are_removed_from_the_text(self):

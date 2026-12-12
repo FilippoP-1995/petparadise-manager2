@@ -10023,9 +10023,41 @@ def muse_practice_data(c,p,event_row=None):
         "ritiro":pickup_data,
         "consegna":event_data(delivery) if delivery else None,
         "stato":get("status"),
-        "pagamento":{"importo":round(total,2) if total>0 else None,"circuito":payment_channel(p),"stato":get("payment_status") or "Da saldare"},
+        # importo = totale della pratica; acconto = acconto registrato sul
+        # circuito della pratica; incassato = quanto risulta gia' pagato;
+        # residuo = quanto resta da incassare (stesso calcolo di "Da pagare"
+        # nel riepilogo pratica e del "Da saldare" in dashboard)
+        "pagamento":{"importo":round(total,2),"circuito":payment_channel(p),"stato":get("payment_status") or "Da saldare",
+                     "acconto":round(channel_deposit(p),2),"incassato":round(received_amount(p),2),"residuo":round(outstanding_amount(p),2)},
         "creata_il":get("created_at")[:19],
     }
+
+
+MUSE_PRACTICES_MAX_LIMIT=100
+
+
+def muse_practice_filters(channel="",payment_status=""):
+    """Filtri di GET /api/muse/practices: (circuito, stato_pagamento) gia'
+    normalizzati, oppure il messaggio di errore."""
+    channel=(channel or "").strip().upper()
+    if channel and channel not in ("W","D"):return "circuito deve essere W o D"
+    status=""
+    if (payment_status or "").strip():
+        status=next((s for s in PAYMENT_STATES if s.lower()==payment_status.strip().lower()),"")
+        if not status:return "stato_pagamento deve essere uno tra: "+", ".join(PAYMENT_STATES)
+    return channel,status
+
+
+def muse_matching_practices(c,channel="",payment_status=""):
+    """Pratiche non nel Cestino (dalla piu' recente) che corrispondono ai
+    filtri, con le sole colonne economiche: il circuito si calcola come in
+    tutto il gestionale (payment_channel), quindi il filtro e' in Python."""
+    cols=",".join(DASHBOARD_OPEN_BALANCE_COLUMNS)
+    rows=c.execute(f"""SELECT {cols} FROM practices WHERE (deleted_at IS NULL OR deleted_at='')
+                       ORDER BY created_at DESC,id DESC""").fetchall()
+    return [row for row in rows
+            if (not channel or payment_channel(row)==channel)
+            and (not payment_status or (row["payment_status"] or "Da saldare")==payment_status)]
 
 
 def muse_clean(value):
@@ -11155,6 +11187,7 @@ class App(BaseHTTPRequestHandler):
         if path == "/webhook/whatsapp": return self.whatsapp_webhook_verify()
         if path == "/api/muse/notifications": return self.muse_notifications_api()
         if path == "/api/muse/practices": return self.muse_practices_api()
+        if path == "/api/muse/practices/summary": return self.muse_practices_summary_api()
         match = re.fullmatch(r"/api/muse/practices/([^/]{1,40})", path)
         if match: return self.muse_practices_api(unquote(match.group(1)))
         if path == "/manifest.json": return self.send_static(ASSETS / "manifest.json","application/manifest+json; charset=utf-8", "no-cache")
@@ -21312,10 +21345,12 @@ class App(BaseHTTPRequestHandler):
         return True
 
     def muse_practices_api(self,number=None):
-        """GET /api/muse/practices/<numero> e GET /api/muse/practices?limit=20
-        (richiesta esplicita dell'utente, 12/12/2026): dati principali delle
-        pratiche per Muse, in sola lettura (solo SELECT), senza email e
-        telefoni. Le pratiche nel Cestino non compaiono."""
+        """GET /api/muse/practices/<numero> e GET /api/muse/practices
+        ?limit=20&offset=0&circuito=W|D&stato_pagamento=... (richiesta
+        esplicita dell'utente, 12/12/2026): dati principali delle pratiche per
+        Muse, in sola lettura (solo SELECT), senza email e telefoni; "totale"
+        = pratiche che corrispondono ai filtri, per scorrerle tutte. Le
+        pratiche nel Cestino non compaiono."""
         if not self.muse_authorized():return
         with db() as c:
             if number is not None:
@@ -21323,13 +21358,57 @@ class App(BaseHTTPRequestHandler):
                                  AND upper(trim(practice_number))=upper(trim(?))""",(number,)).fetchone()
                 if not row:return self.send_json({"ok":False,"error":"Pratica non trovata"},404)
                 return self.send_json({"ok":True,"pratica":muse_clean(muse_practice_data(c,row))})
-            raw=((parse_qs(urlparse(self.path).query).get("limit") or ["20"])[0] or "20").strip()
-            if not raw.isdigit() or int(raw)<1:
-                return self.send_json({"ok":False,"error":"limit deve essere un numero da 1 a 100"},400)
-            limit=min(int(raw),100)
-            rows=c.execute("""SELECT * FROM practices WHERE (deleted_at IS NULL OR deleted_at='')
-                              ORDER BY created_at DESC,id DESC LIMIT ?""",(limit,)).fetchall()
-            return self.send_json({"ok":True,"pratiche":[muse_clean(muse_practice_data(c,row)) for row in rows]})
+            qs=parse_qs(urlparse(self.path).query)
+            arg=lambda name,default="":((qs.get(name) or [default])[0] or default).strip()
+            limit_raw,offset_raw=arg("limit","20"),arg("offset","0")
+            if not limit_raw.isdigit() or not 1<=int(limit_raw)<=MUSE_PRACTICES_MAX_LIMIT:
+                return self.send_json({"ok":False,"error":f"limit deve essere un numero da 1 a {MUSE_PRACTICES_MAX_LIMIT}"},400)
+            if not offset_raw.isdigit():
+                return self.send_json({"ok":False,"error":"offset deve essere un numero da 0 in su"},400)
+            filters=muse_practice_filters(arg("circuito"),arg("stato_pagamento"))
+            if isinstance(filters,str):return self.send_json({"ok":False,"error":filters},400)
+            limit,offset=int(limit_raw),int(offset_raw)
+            matching=muse_matching_practices(c,*filters)
+            page_ids=[row["id"] for row in matching[offset:offset+limit]]
+            rows=[]
+            if page_ids:
+                marks=",".join("?" for _ in page_ids)
+                by_id={row["id"]:row for row in c.execute(f"SELECT * FROM practices WHERE id IN ({marks})",page_ids).fetchall()}
+                rows=[by_id[pid] for pid in page_ids if pid in by_id]
+            return self.send_json({"ok":True,"totale":len(matching),"limit":limit,"offset":offset,
+                                   "filtri":{"circuito":filters[0] or None,"stato_pagamento":filters[1] or None},
+                                   "altre_disponibili":offset+len(rows)<len(matching),
+                                   "pratiche":[muse_clean(muse_practice_data(c,row)) for row in rows]})
+
+    def muse_practices_summary_api(self):
+        """GET /api/muse/practices/summary: per circuito e stato di pagamento,
+        numero di pratiche e somme di importo, incassato e residuo (sola
+        lettura; accetta gli stessi filtri circuito e stato_pagamento)."""
+        if not self.muse_authorized():return
+        qs=parse_qs(urlparse(self.path).query)
+        arg=lambda name:((qs.get(name) or [""])[0] or "").strip()
+        filters=muse_practice_filters(arg("circuito"),arg("stato_pagamento"))
+        if isinstance(filters,str):return self.send_json({"ok":False,"error":filters},400)
+        with db() as c:
+            matching=muse_matching_practices(c,*filters)
+        groups={}
+        totals={"pratiche":0,"importo":0.0,"incassato":0.0,"residuo":0.0}
+        for row in matching:
+            key=(payment_channel(row),row["payment_status"] or "Da saldare")
+            group=groups.setdefault(key,{"circuito":key[0],"stato_pagamento":key[1],"pratiche":0,"importo":0.0,"incassato":0.0,"residuo":0.0})
+            values={"importo":effective_total(row),"incassato":received_amount(row),"residuo":outstanding_amount(row)}
+            for target in (group,totals):
+                target["pratiche"]+=1
+                for name,value in values.items():target[name]+=value
+        def rounded(item):return {k:(round(v,2) if isinstance(v,float) else v) for k,v in item.items()}
+        order={"Da saldare":0,"Acconto":1,"Pagato":2}
+        rows=[rounded(g) for _,g in sorted(groups.items(),key=lambda kv:(kv[0][0]!="W",order.get(kv[0][1],9),kv[0][1]))]
+        per_channel={}
+        for g in rows:
+            ch=per_channel.setdefault(g["circuito"],{"circuito":g["circuito"],"pratiche":0,"importo":0.0,"incassato":0.0,"residuo":0.0})
+            for name in ("pratiche","importo","incassato","residuo"):ch[name]+=g[name]
+        return self.send_json({"ok":True,"filtri":{"circuito":filters[0] or None,"stato_pagamento":filters[1] or None},
+                               "gruppi":rows,"per_circuito":[rounded(v) for v in per_channel.values()],"totale":rounded(totals)})
 
     def muse_notifications_api(self):
         """GET /api/muse/notifications?since=<data>&after_id=<id>: notifiche
