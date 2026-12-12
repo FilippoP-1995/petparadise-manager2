@@ -37,6 +37,8 @@ services:
         value: mailto:assistenza@petparadise.it
       - key: ANTHROPIC_API_KEY
         sync: false
+      - key: MUSE_API_KEY
+        sync: false
     disk:
       name: pet-paradise-data
       mountPath: /var/data

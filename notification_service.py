@@ -264,6 +264,21 @@ def ensure_notification_schema(conn: sqlite3.Connection) -> None:
       event_key TEXT PRIMARY KEY,
       created_at TEXT NOT NULL
     );
+    -- Registro per Muse, l'assistente personale dell'utente (richiesta
+    -- esplicita, 12/12/2026): una riga per ogni notifica emessa, una sola
+    -- volta e mai modificata (a differenza di notifications, che ha una riga
+    -- per destinatario e viene raggruppata sul posto). Letto da
+    -- GET /api/muse/notifications.
+    CREATE TABLE IF NOT EXISTS muse_notification_events (
+      id INTEGER PRIMARY KEY,
+      type TEXT NOT NULL,
+      priority TEXT NOT NULL DEFAULT 'normale',
+      title TEXT NOT NULL,
+      text TEXT NOT NULL,
+      practice_number TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_muse_notification_events_created ON muse_notification_events(created_at);
     CREATE INDEX IF NOT EXISTS idx_notifications_user_created ON notifications(user_id,is_read,created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_notifications_practice ON notifications(practice_id,created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_push_subscriptions_user ON push_subscriptions(user_id);
@@ -277,6 +292,79 @@ def ensure_notification_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE notifications ADD COLUMN group_count INTEGER NOT NULL DEFAULT 1")
     if "archived_at" not in notification_columns:
         conn.execute("ALTER TABLE notifications ADD COLUMN archived_at TEXT")
+
+
+MUSE_RETENTION_DAYS = 30
+MUSE_MAX_RESULTS = 200
+_MUSE_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# Numeri di telefono: almeno 8 cifre (con eventuale +, spazi, punti o
+# trattini). Non tocca importi ("€ 150,00"), date, orari ne' numeri pratica
+# ("CR-000029", 6 cifre).
+_MUSE_PHONE_RE = re.compile(r"(?<![\w\-/.,])\+?\d(?:[ .\-]?\d){7,}(?![\w/])")
+
+
+def muse_safe_text(value) -> str:
+    """Testo della notifica come nel gestionale, ma senza email e numeri di
+    telefono (richiesta dell'utente: non esporre a Muse piu' del necessario)."""
+    text = _MUSE_EMAIL_RE.sub("[email]", str(value or ""))
+    return _MUSE_PHONE_RE.sub("[telefono]", text).strip()
+
+
+def record_muse_event(conn, notification_type, title, text, practice_id=None) -> int | None:
+    """Una riga nel registro per Muse per ogni notifica emessa, prima e
+    indipendentemente dalle preferenze dei singoli utenti. Un errore qui non
+    deve mai bloccare la notifica vera."""
+    try:
+        practice_number = ""
+        if practice_id:
+            row = conn.execute("SELECT practice_number FROM practices WHERE id=?", (practice_id,)).fetchone()
+            practice_number = (row[0] if row else "") or ""
+        now_value = _rome_now()
+        cur = conn.execute(
+            """INSERT INTO muse_notification_events(type,priority,title,text,practice_number,created_at)
+               VALUES(?,?,?,?,?,?)""",
+            (notification_type, notification_priority(notification_type), muse_safe_text(title),
+             muse_safe_text(text), practice_number, now_value.isoformat(timespec="seconds")),
+        )
+        cutoff = (now_value - timedelta(days=MUSE_RETENTION_DAYS)).isoformat(timespec="seconds")
+        conn.execute("DELETE FROM muse_notification_events WHERE created_at<?", (cutoff,))
+        return cur.lastrowid
+    except sqlite3.Error:
+        return None
+
+
+def parse_muse_since(value: str):
+    """'2026-12-12', '2026-12-12T09:30' o con fuso ('...Z', '+01:00') ->
+    stringa confrontabile con created_at (ora italiana, senza fuso).
+    None se il valore non e' valido."""
+    raw = (value or "").strip()
+    if not raw:
+        return ""
+    try:
+        moment = datetime.fromisoformat(raw.replace("Z", "+00:00").replace(" ", "T"))
+    except ValueError:
+        return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone(ZoneInfo("Europe/Rome")).replace(tzinfo=None)
+    return moment.isoformat(timespec="seconds")
+
+
+def muse_events(conn, since: str = "", after_id: int = 0, limit: int = MUSE_MAX_RESULTS) -> list[dict]:
+    rows = conn.execute(
+        """SELECT * FROM muse_notification_events
+           WHERE created_at>? AND id>? ORDER BY id ASC LIMIT ?""",
+        (since or "", int(after_id or 0), max(1, min(int(limit), MUSE_MAX_RESULTS))),
+    ).fetchall()
+    return [{
+        "id": row["id"],
+        "tipo": row["type"],
+        "categoria": NOTIFICATION_TYPES.get(row["type"], ("Notifica", ""))[0],
+        "priorita": row["priority"],
+        "titolo": row["title"],
+        "testo": row["text"],
+        "pratica": row["practice_number"] or None,
+        "data": row["created_at"],
+    } for row in rows]
 
 
 def preference_enabled(conn: sqlite3.Connection, user_id: int, notification_type: str) -> bool:
@@ -325,6 +413,7 @@ def emit_notification(
     """
     if notification_type not in NOTIFICATION_TYPES:
         raise ValueError(f"Tipo notifica non registrato: {notification_type}")
+    record_muse_event(conn, notification_type, title, text, practice_id)
     payload = dict(payload or {})
     if practice_id:
         payload.setdefault("url", f"/pratiche/{practice_id}")

@@ -113,6 +113,7 @@ def calendar_color_settings(conn):
 
 from pdf_service import generate_ddt
 from notification_service import (
+    MUSE_MAX_RESULTS, muse_events, parse_muse_since,
     NOTIFICATION_TYPES,
     emit_notification,
     ensure_notification_schema,
@@ -11031,6 +11032,7 @@ class App(BaseHTTPRequestHandler):
         if path == "/cron/whatsapp": return self.whatsapp_cron()
         if path == "/cron/backup": return self.backup_cron()
         if path == "/webhook/whatsapp": return self.whatsapp_webhook_verify()
+        if path == "/api/muse/notifications": return self.muse_notifications_api()
         if path == "/manifest.json": return self.send_static(ASSETS / "manifest.json","application/manifest+json; charset=utf-8", "no-cache")
         if path == "/sw.js": return self.service_worker()
         static_assets={
@@ -21170,6 +21172,35 @@ class App(BaseHTTPRequestHandler):
         if not hmac.compare_digest(provided,secret):
             return False, f"secret errato ricevuto da {source}: lunghezza_ricevuta={len(provided)} lunghezza_attesa={len(secret)}"
         return True, f"secret corretto ricevuto da {source}"
+
+    def muse_notifications_api(self):
+        """GET /api/muse/notifications?since=<data>&after_id=<id>: notifiche
+        nuove in JSON per Muse, l'assistente personale dell'utente (richiesta
+        esplicita, 12/12/2026). Accesso solo con l'header
+        "Authorization: Bearer <MUSE_API_KEY>"; mai la chiave nell'URL, che
+        finirebbe nei log. Nessuna sessione del gestionale."""
+        secret=os.environ.get("MUSE_API_KEY","").strip()
+        if not secret:
+            return self.send_json({"ok":False,"error":"Accesso per Muse non configurato"},503)
+        header=(self.headers.get("Authorization","") or "").strip()
+        provided=header[7:].strip() if header[:7].lower()=="bearer " else ""
+        if not provided or not hmac.compare_digest(provided.encode("utf-8"),secret.encode("utf-8")):
+            print("[MUSE] 401 chiave mancante o errata",flush=True)
+            return self.send_json({"ok":False,"error":"Non autorizzato"},401)
+        qs=parse_qs(urlparse(self.path).query)
+        since=parse_muse_since((qs.get("since") or [""])[0])
+        after_raw=((qs.get("after_id") or ["0"])[0] or "0").strip()
+        if since is None or not after_raw.isdigit():
+            return self.send_json({"ok":False,"error":"Parametri non validi: since deve essere una data (es. 2026-12-12 o 2026-12-12T09:30:00), after_id un numero"},400)
+        with db() as c:
+            items=muse_events(c,since=since,after_id=int(after_raw))
+        return self.send_json({
+            "ok":True,
+            "notifiche":items,
+            "ultimo_id":items[-1]["id"] if items else int(after_raw),
+            "altre_disponibili":len(items)>=MUSE_MAX_RESULTS,
+            "ora_server":rome_now().replace(tzinfo=None).isoformat(timespec="seconds"),
+        })
 
     def whatsapp_cron(self):
         ok,reason=self.whatsapp_cron_authorized()

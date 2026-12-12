@@ -110,6 +110,7 @@ Solo i nomi: **mai** scrivere valori, token o password in chat, commit o documen
 - Notifiche push: `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, `VAPID_SUBJECT`.
 - Email: `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_USE_TLS`, `EMAIL_FROM_ADDRESS`, `EMAIL_FROM_NAME`.
 - Assistente AI: `ANTHROPIC_API_KEY`, `AI_ASSISTANT_MODEL`.
+- Muse (assistente personale dell'utente, `GET /api/muse/notifications`): `MUSE_API_KEY`.
 - Percorsi/orari: `GOOGLE_MAPS_API_KEY`.
 - Solo lettura (versione mostrata nell'app): `RENDER_GIT_COMMIT`, `SOURCE_VERSION`.
 - V2 (branch `v2-development`): `DATABASE_URL`, `SESSION_TTL_DAYS`, `ENVIRONMENT`, `PPM_V2_ADMIN_USERNAME`, `PPM_V2_ADMIN_PASSWORD`, `PPM_V2_ADMIN_DISPLAY_NAME`.
