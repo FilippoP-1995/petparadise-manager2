@@ -9512,6 +9512,16 @@ def calendar_species_emoji(species):
 PROVENANCE_CHIP_COLORS = 8
 
 
+def practice_zone_code(row):
+    """Sigla mostrata accanto agli animali nel Programma Cremazioni.
+    Richiesta esplicita dell'utente (29/12/2026): indica la ZONA RICONSEGNA
+    (delivery_zone), non piu' la provenienza. Per le pratiche senza zona
+    salvata si usa la provenienza, che e' anche il valore predefinito della
+    zona riconsegna (vedi normalized_fields)."""
+    data=dict(row) if not isinstance(row,dict) else row
+    return (data.get("delivery_zone") or data.get("provenance") or "").strip().upper()
+
+
 def provenance_color_class(code):
     """Classe colore per la chip di provenienza (L, E, F...), assegnata in modo
     deterministico in base alla sigla stessa — non alla specie dell'animale —
@@ -15850,7 +15860,7 @@ class App(BaseHTTPRequestHandler):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
             weight_txt=f' ({esc(weight)} kg)' if weight else ''
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             provenance_html=f'<span class="cremation-provenance-chip cremation-week-animal-provenance {provenance_color_class(code)}">{esc(code)}</span>' if code else ''
             tags=self.tag_badges(row)
             tags_line_html=f'<span class="cremation-week-animal-tag">{tags}</span>' if '<span class="badge' in tags else ''
@@ -15904,7 +15914,7 @@ class App(BaseHTTPRequestHandler):
         def waiting_card_html(row):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             tags=self.tag_badges(row)
             urn=urn_value(row)
             extra=""
@@ -15931,7 +15941,7 @@ class App(BaseHTTPRequestHandler):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
             weight_html=f'{esc(weight)} kg' if weight else '<span class="cremation-dash">—</span>'
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             provenance_html=f'<span class="cremation-provenance-chip {provenance_color_class(code)}">{esc(code)}</span>' if code else '<span class="cremation-dash">—</span>'
             url=practice_url(row,cycle_id)
             remove_html=f'<button type="button" class="cremation-animal-remove" onclick="event.stopPropagation();cremationRemoveFromCycle(this,{row["id"]})" aria-label="Rimuovi dal ciclo" title="Rimuovi dal ciclo">{lucide("x")}</button>' if removable else ""
@@ -15971,7 +15981,7 @@ class App(BaseHTTPRequestHandler):
                 <span class="cremation-animal-avatar {avatar_cls}" aria-hidden="true">{avatar_emoji}</span>
                 <div class="cremation-animal-name-wrap"><span class="cremation-animal-name">{prefix}{animal_name_html(row)}</span><span class="cremation-animal-weight">{weight_html}</span></div>
               </div>
-              <div class="cremation-animal-col"><small>Provenienza</small>{provenance_html}</div>
+              <div class="cremation-animal-col"><small>Zona riconsegna</small>{provenance_html}</div>
               <div class="cremation-animal-col"><small>Etichette</small><div class="cremation-animal-tags">{tags_html(row)}</div></div>
               <div class="cremation-animal-col"><small>Urna</small><div class="cremation-animal-urn">{urn_html(row)}{accessory_html(row)}</div></div>
               <div class="cremation-animal-col"><small>Ritiro</small>{pickup_html}</div>
@@ -16202,7 +16212,7 @@ class App(BaseHTTPRequestHandler):
         def add_animal_card_html(row):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             owner=owner_label(row)
             meta_bits=[bit for bit in (f'{esc(weight)} kg' if weight else '',esc(owner) if owner else '',
                        f'<span class="cremation-provenance-chip {provenance_color_class(code)}">{esc(code)}</span>' if code else '') if bit]
@@ -16453,7 +16463,7 @@ class App(BaseHTTPRequestHandler):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
             weight_html=f'{esc(weight)} kg' if weight else '<span class="cremation-dash">—</span>'
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             provenance_html=f'<span class="cremation-provenance-chip {provenance_color_class(code)}">{esc(code)}</span>' if code else '<span class="cremation-dash">—</span>'
             url=practice_url(row,cycle_id)
             remove_html=f'<button type="button" class="cremation-animal-remove" onclick="event.stopPropagation();cremationRemoveFromCycle(this,{row["id"]})" aria-label="Rimuovi dal ciclo" title="Rimuovi dal ciclo">{lucide("x")}</button>' if removable else ""
@@ -16493,7 +16503,7 @@ class App(BaseHTTPRequestHandler):
                 <span class="cremation-animal-avatar {avatar_cls}" aria-hidden="true">{avatar_emoji}</span>
                 <div class="cremation-animal-name-wrap"><span class="cremation-animal-name">{prefix}{animal_name_html(row)}</span><span class="cremation-animal-weight">{weight_html}</span></div>
               </div>
-              <div class="cremation-animal-col"><small>Provenienza</small>{provenance_html}</div>
+              <div class="cremation-animal-col"><small>Zona riconsegna</small>{provenance_html}</div>
               <div class="cremation-animal-col"><small>Etichette</small><div class="cremation-animal-tags">{tags_html(row)}</div></div>
               <div class="cremation-animal-col"><small>Urna</small><div class="cremation-animal-urn">{urn_html(row)}{accessory_html(row)}</div></div>
               <div class="cremation-animal-col"><small>Ritiro</small>{pickup_html}</div>
@@ -16510,7 +16520,7 @@ class App(BaseHTTPRequestHandler):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
             weight_txt=f' ({esc(weight)} kg)' if weight else ''
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             provenance_html=f'<span class="cremation-provenance-chip cremation-week-animal-provenance {provenance_color_class(code)}">{esc(code)}</span>' if code else ''
             tags=self.tag_badges(row)
             tags_html=f'<span class="cremation-week-animal-tag">{tags}</span>' if '<span class="badge' in tags else ''
@@ -16553,7 +16563,7 @@ class App(BaseHTTPRequestHandler):
             species_html=esc(row["species"]) if row["species"] else '<span class="cremation-dash">—</span>'
             owner=owner_label(row)
             owner_html=esc(owner) if owner else '<span class="cremation-dash">—</span>'
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             provenance_html=f'<span class="cremation-provenance-chip {provenance_color_class(code)}">{esc(code)}</span>' if code else '<span class="cremation-dash">—</span>'
             pickup_html=esc(date_it(row["pickup_date"] or row["created_at"]))
             payment=row["payment_status"] or "Da saldare"
@@ -16571,7 +16581,7 @@ class App(BaseHTTPRequestHandler):
               </div>
               <div class="cremation-animal-col"><small>Specie</small><span>{species_html}</span></div>
               <div class="cremation-animal-col"><small>Proprietario</small><span>{owner_html}</span></div>
-              <div class="cremation-animal-col"><small>Provenienza</small>{provenance_html}</div>
+              <div class="cremation-animal-col"><small>Zona riconsegna</small>{provenance_html}</div>
               <div class="cremation-animal-col"><small>Ritiro</small><span>{pickup_html}</span></div>
               <div class="cremation-animal-col"><small>Pratica</small><span>{esc(row["practice_number"] or "-")}</span></div>
               <div class="cremation-animal-col"><small>Pagamento</small><span>{payment_html}</span></div>
@@ -16884,7 +16894,7 @@ class App(BaseHTTPRequestHandler):
         def add_animal_card_html(row):
             avatar_emoji,avatar_cls=species_avatar(row["species"] if "species" in row.keys() else "")
             weight=(row["estimated_weight"] or "").strip()
-            code=(row["provenance"] or "").strip().upper()
+            code=practice_zone_code(row)
             owner=owner_label(row)
             meta_bits=[bit for bit in (f'{esc(weight)} kg' if weight else '',esc(owner) if owner else '',
                        f'<span class="cremation-provenance-chip {provenance_color_class(code)}">{esc(code)}</span>' if code else '') if bit]

@@ -5738,6 +5738,36 @@ class PetParadiseTests(unittest.TestCase):
         self.assertEqual(app.provenance_color_class(" L "), app.provenance_color_class("L"))
         self.assertNotEqual(app.provenance_color_class("L"), app.provenance_color_class("E"))
 
+    def test_cremation_schedule_letter_shows_delivery_zone_not_provenance(self):
+        with app.db() as conn:
+            admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+            stamp = app.now()
+            cycle_id = conn.execute(
+                "INSERT INTO cremation_cycles(cycle_date,status,planned_start,planned_end,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                ("2026-07-20", "in_attesa", "09:40", "11:10", stamp, stamp),
+            ).lastrowid
+            for code, prov, zone, cyc in (("CR-ZONA1", "L", "P", cycle_id), ("CR-ZONA2", "E", "", None)):
+                conn.execute(
+                    """INSERT INTO practices(practice_number,request_origin,destination_branch,status,service_type,
+                       pickup_date,created_at,updated_at,created_by,animal_name,provenance,delivery_zone,cremation_cycle_id)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (code, "Privato", "Livorno", "Ritirato" if cyc is None else "In programma", "Cremazione singola",
+                     "2026-07-20", stamp, stamp, admin["id"], code, prov, zone, cyc),
+                )
+        self.assertEqual(app.practice_zone_code({"provenance": "l", "delivery_zone": "p"}), "P")
+        self.assertEqual(app.practice_zone_code({"provenance": "e", "delivery_zone": ""}), "E")
+        for path in ("/programma-cremazioni?data=2026-07-20", "/programma-cremazioni?vista=settimana&data=2026-07-20"):
+            out = []
+            self.handler.path = path
+            self.handler.send_html = lambda content, *args: out.append(content)
+            self.handler.cremation_schedule(admin)
+            page = out[-1]
+            # animale nel ciclo: zona P (non la provenienza L)
+            self.assertIn(f'{app.provenance_color_class("P")}">P</span>', page)
+            self.assertNotIn(f'{app.provenance_color_class("L")}">L</span>', page)
+            self.assertIn("<small>Zona riconsegna</small>", page)
+            self.assertNotIn("<small>Provenienza</small>", page)
+
     def test_cremation_week_view_shows_provenance_on_the_collapsed_cycle_card(self):
         monday = date(2026, 7, 20)
         with app.db() as conn:
