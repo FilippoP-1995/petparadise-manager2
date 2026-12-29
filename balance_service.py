@@ -83,6 +83,9 @@ class BalanceFilters:
     status: str | None = None
     search: str = ""
     include_technical: bool = False
+    # Profilo Supervisore (app.py): includere tra i "da riscuotere" anche le
+    # pratiche D nel Cestino cancellate dagli altri profili.
+    include_deleted_d: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1674,9 +1677,14 @@ def get_outstanding_balances(
         raise InvalidMovementError("date_to is required for outstanding balances")
     if filters.status and filters.status!="Da saldare":
         return []
+    alive="(p.deleted_at IS NULL OR p.deleted_at='' OR date(p.deleted_at)>date(?))"
+    if filters.include_deleted_d:
+        alive=("(p.deleted_at IS NULL OR p.deleted_at='' OR date(p.deleted_at)>date(?) OR ("
+               "CAST(REPLACE(COALESCE(NULLIF(p.total_text,''),'0'),',','.') AS REAL)>0 "
+               "AND COALESCE(p.deleted_by,0) NOT IN (SELECT id FROM users WHERE role='supervisore')))")
     clauses=[
         "date(p.created_at)<=date(?)",
-        "(p.deleted_at IS NULL OR p.deleted_at='' OR date(p.deleted_at)>date(?))",
+        alive,
     ]
     arguments: list[object]=[filters.date_to,filters.date_to]
     if filters.payment_method:

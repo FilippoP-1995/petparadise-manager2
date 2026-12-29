@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import hmac
 import html
@@ -1202,6 +1203,15 @@ def init_db():
             c.execute(
                 "INSERT INTO users(username,password_hash,display_name,role) VALUES(?,?,?,?)",
                 ("admin", password_hash("petparadise"), "Amministratore", "admin"),
+            )
+        # Profilo Supervisore (richiesta esplicita dell'utente, 29/12/2026):
+        # stessi permessi dell'admin e in piu' vede le pratiche D cancellate
+        # dagli altri profili. Password iniziale standard da cambiare al primo
+        # accesso, come per gli operatori. Inserito una sola volta.
+        if not c.execute("SELECT 1 FROM users WHERE username='supervisore'").fetchone():
+            c.execute(
+                "INSERT INTO users(username,password_hash,display_name,role,must_change_password) VALUES(?,?,?,?,1)",
+                ("supervisore", password_hash("petparadise"), "Supervisore", SUPERVISOR_ROLE),
             )
         for op_username, op_display_name in (
             ("serena", "Serena"), ("alessio", "Alessio"),
@@ -9512,6 +9522,57 @@ def calendar_species_emoji(species):
 PROVENANCE_CHIP_COLORS = 8
 
 
+SUPERVISOR_ROLE = "supervisore"
+
+
+def has_admin_rights(user):
+    """Permessi da amministratore: ruolo admin oppure Supervisore (richiesta
+    esplicita dell'utente, 29/12/2026: il Supervisore puo' fare tutto quello
+    che fa l'amministratore)."""
+    try:
+        role = user["role"]
+    except (KeyError, IndexError, TypeError):
+        return False
+    return role in ("admin", SUPERVISOR_ROLE)
+
+
+def supervisor_deleted_d_sql(alias=""):
+    """Condizione SQL: pratica nel Cestino, circuito D (Totale D > 0, stessa
+    regola di payment_channel/uses_total_d) e cancellata da un profilo che
+    non e' il Supervisore. Sono le pratiche che il Supervisore continua a
+    vedere (richiesta esplicita dell'utente, 29/12/2026)."""
+    a=f"{alias}." if alias else ""
+    return (f"(COALESCE({a}deleted_at,'')<>'' "
+            f"AND CAST(REPLACE(COALESCE(NULLIF({a}total_text,''),'0'),',','.') AS REAL)>0 "
+            f"AND COALESCE({a}deleted_by,0) NOT IN (SELECT id FROM users WHERE role='{SUPERVISOR_ROLE}'))")
+
+
+def practice_alive_sql(user, alias=""):
+    """Pratiche "vive" per l'utente: non cancellate; per il Supervisore anche
+    le pratiche D cancellate dagli altri profili."""
+    a=f"{alias}." if alias else ""
+    base=f"({a}deleted_at IS NULL OR {a}deleted_at='')"
+    return f"({base} OR {supervisor_deleted_d_sql(alias)})" if is_supervisor(user) else base
+
+
+def deleted_practice_label(c, row):
+    """Etichetta rossa per una pratica D cancellata vista dal Supervisore."""
+    data=dict(row)
+    who=""
+    if data.get("deleted_by"):
+        found=c.execute("SELECT display_name,username FROM users WHERE id=?",(data["deleted_by"],)).fetchone()
+        if found:who=found["display_name"] or found["username"]
+    when=date_it(str(data.get("deleted_at") or "")[:10])
+    return f'<span class="badge tag-red deleted-practice-badge">CANCELLATA{" da "+esc(who) if who else ""} il {esc(when)}</span>'
+
+
+def is_supervisor(user):
+    try:
+        return user["role"] == SUPERVISOR_ROLE
+    except (KeyError, IndexError, TypeError):
+        return False
+
+
 def practice_zone_code(row):
     """Sigla mostrata accanto agli animali nel Programma Cremazioni.
     Richiesta esplicita dell'utente (29/12/2026): indica la ZONA RICONSEGNA
@@ -10663,7 +10724,7 @@ def dashboard_practice_date_sql(kind, alias="practices"):
     return "NULL"
 
 
-def dashboard_payment_movements(c, date_from, date_to):
+def dashboard_payment_movements(c, date_from, date_to, user=None):
     """Movimenti di incasso REALI (Acconto/Saldo/Incasso completo, circuiti
     W e D) nel periodo, uno per riga — stessa fonte, stesso filtro data e
     stessa esclusione storni gia' usati dal ledger Bilanci
@@ -10686,7 +10747,7 @@ def dashboard_payment_movements(c, date_from, date_to):
                p.owner_first_name,p.owner_last_name,p.owner_company,p.collaborator_name
         FROM balance_movements b
         JOIN practices p ON p.id=b.practice_id
-        WHERE b.practice_id IS NOT NULL AND (p.deleted_at IS NULL OR p.deleted_at='')
+        WHERE b.practice_id IS NOT NULL AND """+practice_alive_sql(user,"p")+"""
           AND b.ledger_section='Entrata' AND b.amount_cents>0
           AND b.category IN ('W','D')
           AND b.movement_type IN ('Acconto','Saldo','Incasso completo')
@@ -11130,7 +11191,7 @@ def layout(title, body, user=None):
             unread=conn.execute("SELECT count(*) n FROM notifications WHERE user_id=? AND is_read=0",(user["id"],)).fetchone()["n"]
             open_reminders_count=conn.execute("SELECT count(*) n FROM reminders WHERE completed_at IS NULL AND read_at IS NULL AND (snoozed_until IS NULL OR snoozed_until<=?)",(now(),)).fetchone()["n"]
             portal_summary=partner_service.pending_summary(conn)
-            backup_problem=backup_health_problem(conn) if user["role"]=="admin" else ""
+            backup_problem=backup_health_problem(conn) if has_admin_rights(user) else ""
             if backup_problem and backup_alert_snoozed(conn,backup_problem):backup_problem=""
             portal_items=partner_service.pending_requests(conn,limit=3) if portal_summary["pending"] else []
         portal_badge=f'<span class="notification-badge partner-badge">{portal_summary["pending"] if portal_summary["pending"]<100 else "99+"}</span>' if portal_summary["pending"] else ''
@@ -11430,6 +11491,7 @@ class App(BaseHTTPRequestHandler):
         if path == "/archivio/pratiche": return self.archive(user)
         if path == "/archivio/clienti": return self.clients_archive(user)
         if path == "/cestino": return self.trash_page(user)
+        if path == "/pratiche-d-cancellate": return self.supervisor_deleted_page(user)
         if path == "/cestino/backup": return self.backup_lookup_page(user)
         if path == "/database-mesi": return self.redirect("/pratiche")
         if path == "/veterinari": return self.veterinarians_page(user)
@@ -11495,6 +11557,11 @@ class App(BaseHTTPRequestHandler):
         if path == "/login": return self.login_submit()
         user = self.require_user()
         if not user: return
+        # Supervisore: le pratiche D cancellate che vede sono in sola lettura
+        # (tranne ripristino ed eliminazione definitiva dal Cestino).
+        trashed_match=re.fullmatch(r"/(?:api/)?pratiche/(\d+)/([\w\-/]+)", path)
+        if trashed_match and trashed_match.group(2) not in ("ripristina","elimina-definitiva") and self.supervisor_blocked_on_trashed(user,int(trashed_match.group(1))):
+            return self.redirect(f"/pratiche/{trashed_match.group(1)}")
         if user["must_change_password"] and path != "/imposta-password" and not path.startswith("/api/"):
             return self.redirect("/imposta-password")
         if path == "/imposta-password": return self.change_password_submit(user)
@@ -11756,7 +11823,7 @@ class App(BaseHTTPRequestHandler):
         q=parse_qs(urlparse(getattr(self,"path","/")).query);today=rome_now().date()
         practice_period,practice_from,practice_to=dashboard_period_bounds((q.get("pratiche_periodo") or ["oggi"])[0],today)
         payment_period,payment_from,payment_to=dashboard_period_bounds((q.get("pagamenti_periodo") or ["oggi"])[0],today)
-        active="p.deleted_at IS NULL OR p.deleted_at=''"
+        active=practice_alive_sql(user,"p")
         ritiro_date=dashboard_practice_date_sql("ritirati","p");programma_date=dashboard_practice_date_sql("in_programma","p");consegna_date=dashboard_practice_date_sql("consegnati","p")
         rome_today=datetime.now(ROME_TZ).date();week_start=rome_today-timedelta(days=6);yesterday=rome_today-timedelta(days=1)
         period_index_map={"oggi":0,"settimana":1,"mese":2}
@@ -11800,7 +11867,7 @@ class App(BaseHTTPRequestHandler):
             da_saldare_count=len(open_due)
             da_saldare_total=sum(outstanding_amount(row) for row in open_due)
             def compute_payment_period(p_from,p_to):
-                movements=dashboard_payment_movements(c,p_from,p_to)
+                movements=dashboard_payment_movements(c,p_from,p_to,user)
                 acconto_movements=[row for row in movements if row["movement_type"]=="Acconto"]
                 saldo_movements=[row for row in movements if row["movement_type"] in ("Saldo","Incasso completo")]
                 p_counts={"Da saldare":da_saldare_count,"Acconto":len(acconto_movements),"Pagato":len(saldo_movements)}
@@ -11813,7 +11880,7 @@ class App(BaseHTTPRequestHandler):
             payment_data_by_period={p:compute_payment_period(*bounds) for p,bounds in period_bounds.items()}
             payment_counts,payment_totals=payment_data_by_period[payment_period]
             total_incassato=payment_totals["Acconto"]+payment_totals["Pagato"]
-            recent=c.execute("SELECT * FROM practices WHERE deleted_at IS NULL OR deleted_at='' ORDER BY date(COALESCE(NULLIF(pickup_date,''),created_at)) DESC,id DESC LIMIT 10").fetchall()
+            recent=c.execute(f"SELECT * FROM practices WHERE {practice_alive_sql(user)} ORDER BY date(COALESCE(NULLIF(pickup_date,''),created_at)) DESC,id DESC LIMIT 10").fetchall()
             sync_reminders(c)
             open_reminders=c.execute("SELECT * FROM reminders WHERE completed_at IS NULL AND (snoozed_until IS NULL OR snoozed_until<=?) ORDER BY created_at ASC",(now(),)).fetchall()
             weekly_filters=normalize_balance_filters(date_from=week_start.isoformat(),date_to=rome_today.isoformat())
@@ -11835,7 +11902,7 @@ class App(BaseHTTPRequestHandler):
             consegnati_by_day=daily_practice_counts(consegna_date,"p.status='Consegnato'")
             da_consegnare_event_date=status_event_date_sql("Da consegnare","p")
             da_consegnare_by_day=daily_practice_counts(da_consegnare_event_date,"p.status='Da consegnare'")
-            trend_movements=dashboard_payment_movements(c,week_start,rome_today)
+            trend_movements=dashboard_payment_movements(c,week_start,rome_today,user)
             acconto_by_day={};saldo_by_day={};total_by_day={}
             for row in trend_movements:
                 d=(row["movement_date"] or "")[:10]
@@ -12230,7 +12297,7 @@ class App(BaseHTTPRequestHandler):
         category=value("categoria")
         payment_method=value("metodo")
         status_filter=value("stato")
-        audit_mode=(value("audit")=="1" and user["role"]=="admin")
+        audit_mode=(value("audit")=="1" and has_admin_rights(user))
         collaborator_raw=value("collaboratore")
         operator_raw=value("operatore")
         search=value("ricerca")
@@ -12246,6 +12313,7 @@ class App(BaseHTTPRequestHandler):
                 operator_id=operator_id,status=status_filter,search=search,
                 include_technical=audit_mode,
             )
+            if is_supervisor(user):filters=dataclasses.replace(filters,include_deleted_d=True)
         except BalanceError as exc:
             error=error or f"Filtri non validi: {exc}"
             date_from=today.replace(day=1).isoformat();date_to=today.isoformat()
@@ -12519,7 +12587,7 @@ class App(BaseHTTPRequestHandler):
               <div class="field"><label for="balanceCollaborator">Collaboratore</label><select id="balanceCollaborator" name="collaboratore">{collaborator_options}</select></div>
               <div class="field"><label for="balanceMethod">Metodo pagamento</label><select id="balanceMethod" name="metodo">{method_options}</select></div>
               <div class="field"><label for="balanceOperator">Operatore</label><select id="balanceOperator" name="operatore">{operator_options}</select></div>
-              {f'<label class="modern-check"><input type="checkbox" name="audit" value="1" {"checked" if audit_mode else ""}> Mostra movimenti tecnici / rettifiche</label>' if user["role"]=="admin" else ""}
+              {f'<label class="modern-check"><input type="checkbox" name="audit" value="1" {"checked" if audit_mode else ""}> Mostra movimenti tecnici / rettifiche</label>' if has_admin_rights(user) else ""}
             </div>
           </details>
           <div class="actions balance-filter-actions"><button class="btn">Applica filtri</button><a class="btn ghost" href="/bilanci">Azzera</a></div>
@@ -13667,7 +13735,7 @@ class App(BaseHTTPRequestHandler):
         with db() as c:legend_color_settings=calendar_color_settings(c)
         legend_section=f'<div style="height:14px"></div><section class="section"><h2>Legenda colori</h2><p class="sub">Significato dei colori usati nel calendario, per operatore e per stato/tipo evento.</p>{self.calendar_legend_html(legend_color_settings)}</section>'
         colors_section=''
-        if user["role"]=="admin":
+        if has_admin_rights(user):
             color_settings=legend_color_settings
             def swatch_row(field_name,current_hex):
                 return ''.join(f'<label class="calendar-color-swatch{" is-selected" if hexval==current_hex else ""}" style="background:{hexval}"><input type="radio" name="{field_name}" value="{hexval}" {"checked" if hexval==current_hex else ""}></label>' for hexval in CALENDAR_COLOR_PALETTE)
@@ -14336,7 +14404,7 @@ class App(BaseHTTPRequestHandler):
         self.redirect("/turni/reperibilita")
 
     def save_calendar_colors(self,user):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono modificare i colori del calendario.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono modificare i colori del calendario.")
         form=self.form()
         operators={};types={}
         for name in CALENDAR_OPERATORS:
@@ -14439,7 +14507,7 @@ class App(BaseHTTPRequestHandler):
         title_value="" if event_type=="Appuntamento" and re.fullmatch(r"PROMEMORIA\s*",str(raw("title","")).strip(),flags=re.I) else val("title")
         types=''.join(f'''<label class="calendar-type-option"><input type="radio" name="event_type" value="{kind}" {"checked" if event_type==kind else ""} required onclick="calendarTypeSelected(this)"><span class="calendar-event-type-icon calendar-icon-{color}">{lucide(icon_name)}</span><span><b>{label}</b><small class="sub">{desc}</small></span><span class="calendar-type-check">{lucide("check-circle")}</span></label>''' for kind,label,desc,icon_name,color in (("Ritiro","RITIRO","Ritiro presso veterinario o privato","paw","pink"),("Ritiro in sede","RITIRO IN SEDE","Consegna presso una sede","home","blue"),("Riconsegna","RICONSEGNA","Riconsegna al cliente","archive","green"),("Riconsegna in sede","RICONSEGNA IN SEDE","Ritiro ceneri presso sede","truck","orange"),("Appuntamento","PROMEMORIA","Promemoria, riunioni, fornitori e impegni","bell","purple")))
         operator_options='<option value="">Seleziona operatore</option>'+''.join(f'<option {"selected" if raw("operator_name")==name else ""}>{name}</option>' for name in CALENDAR_OPERATORS)
-        if user["role"]=="admin":
+        if has_admin_rights(user):
             operator_field=f'<label>Operatore *</label><select name="operator_name" required>{operator_options}</select><small class="calendar-wizard-error" data-operator-error></small>'
         else:
             operator_display=raw("operator_name") or user["display_name"]
@@ -14612,7 +14680,7 @@ class App(BaseHTTPRequestHandler):
                 if event_id:
                     old=c.execute("SELECT * FROM calendar_events WHERE id=? AND (deleted_at IS NULL OR deleted_at='')",(event_id,)).fetchone()
                     if not old:return self.send_error(404)
-                    if user["role"]!="admin": data["operator_name"]=old["operator_name"]
+                    if not has_admin_rights(user): data["operator_name"]=old["operator_name"]
                     assignments=','.join(f"{key}=?" for key in data)
                     c.execute(f"UPDATE calendar_events SET {assignments},updated_at=?,updated_by=? WHERE id=?",tuple(data.values())+(stamp,user["id"],event_id))
                     for key,value in data.items():
@@ -14628,7 +14696,7 @@ class App(BaseHTTPRequestHandler):
                     self.calendar_emit_event_updated(c,user,event_id,old["event_status"])
                 else:
                     created_now=True
-                    if user["role"]!="admin": data["operator_name"]=user["display_name"]
+                    if not has_admin_rights(user): data["operator_name"]=user["display_name"]
                     cols=list(data)+["created_by","created_at","updated_at","updated_by"]
                     cur=c.execute(f"INSERT INTO calendar_events({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",tuple(data.values())+(user["id"],stamp,stamp,user["id"]));event_id=cur.lastrowid
                     calendar_sync_children(c,event_id,animals,estimates,stamp);calendar_add_history(c,event_id,user["id"],"Creazione evento","",data["title"],stamp)
@@ -14899,7 +14967,7 @@ class App(BaseHTTPRequestHandler):
             # resta bloccato solo un evento annullato.
             if event["event_type"] in ("Ritiro","Ritiro in sede") and event["event_status"]!="Annullato":
                 if event["linked_practice_id"]:
-                    unlink=f'''<form method="post" action="/calendario/{event_id}/scollega-pratica" onsubmit="return confirm('Confermi lo scollegamento della pratica da questo evento?')" style="margin-top:8px"><input type="hidden" name="confirm" value="SCOLLEGA"><button class="btn danger-btn" type="submit">Scollega pratica</button></form>''' if user["role"]=="admin" else ''
+                    unlink=f'''<form method="post" action="/calendario/{event_id}/scollega-pratica" onsubmit="return confirm('Confermi lo scollegamento della pratica da questo evento?')" style="margin-top:8px"><input type="hidden" name="confirm" value="SCOLLEGA"><button class="btn danger-btn" type="submit">Scollega pratica</button></form>''' if has_admin_rights(user) else ''
                     pending_pickup_reminder='<p class="sub" style="margin-top:6px">Il ritiro non risulta ancora effettuato: ricordati di aggiornare lo stato (evento e pratica) una volta ritirato l\'animale.</p>' if event["event_status"]!="Ritirato" else ''
                     link_practice_card=f'''<div class="calendar-tap-card"><span class="calendar-tap-card-icon">{lucide("receipt")}</span><div class="calendar-tap-card-body"><small>Pratica collegata</small><p>{esc(event["practice_number"])}</p>{pending_pickup_reminder}<a class="btn ghost" style="margin-top:8px" href="/pratiche/{event['linked_practice_id']}">Apri pratica</a>{unlink}</div></div>'''
                 else:
@@ -14953,7 +15021,7 @@ class App(BaseHTTPRequestHandler):
             rows=''.join(f'<div class="calendar-estimate-row-v2"><span class="calendar-estimate-preset">{esc(i["description"])}</span><span style="margin-left:auto;font-weight:700">{money_it(i["amount"])}</span></div>' for i in estimates) or '<p>Nessuna voce.</p>'
             panel=f'<div class="calendar-card-list">{rows}<div class="calendar-estimate-total-bar"><span>Totale automatico</span><b>{money_it(estimate_total)}</b></div></div>'
         elif tab=="commenti":
-            comment_html=''.join(f'<article class="calendar-comment"><b>{esc(row["display_name"])}</b><small class="sub"> · {esc(row["created_at"].replace("T"," ")[:16])}{" · modificato" if row["updated_at"] else ""}{" · eliminato" if row["deleted_at"] else ""}</small><p>{esc("Commento eliminato" if row["deleted_at"] else row["message"])}</p>{f"<details><summary>Modifica commento</summary><form method=\"post\" action=\"/calendario/{event_id}/commenti/{row['id']}/modifica\"><textarea name=\"message\" required maxlength=\"2000\">{esc(row['message'])}</textarea><button class=\"btn ghost\">Salva</button></form></details><form method=\"post\" action=\"/calendario/{event_id}/commenti/{row['id']}/elimina\"><button class=\"btn ghost\">Elimina</button></form>" if not row["deleted_at"] and (row["user_id"]==user["id"] or user["role"]=="admin") else ""}</article>' for row in comments) or '<p>Nessun commento.</p>'
+            comment_html=''.join(f'<article class="calendar-comment"><b>{esc(row["display_name"])}</b><small class="sub"> · {esc(row["created_at"].replace("T"," ")[:16])}{" · modificato" if row["updated_at"] else ""}{" · eliminato" if row["deleted_at"] else ""}</small><p>{esc("Commento eliminato" if row["deleted_at"] else row["message"])}</p>{f"<details><summary>Modifica commento</summary><form method=\"post\" action=\"/calendario/{event_id}/commenti/{row['id']}/modifica\"><textarea name=\"message\" required maxlength=\"2000\">{esc(row['message'])}</textarea><button class=\"btn ghost\">Salva</button></form></details><form method=\"post\" action=\"/calendario/{event_id}/commenti/{row['id']}/elimina\"><button class=\"btn ghost\">Elimina</button></form>" if not row["deleted_at"] and (row["user_id"]==user["id"] or has_admin_rights(user)) else ""}</article>' for row in comments) or '<p>Nessun commento.</p>'
             panel=f'''<section class="section">{comment_html}<form method="post" action="/calendario/{event_id}/commento" style="margin-top:15px"><label>Nuovo commento</label><textarea name="message" required maxlength="2000"></textarea><button class="btn">Invia commento</button></form></section>'''
         else:panel='<section class="section timeline">'+''.join(f'<div class="event"><b>{esc(row["action"])}</b><small class="sub"> · {esc(row["display_name"] or "Sistema")} · {esc(row["created_at"].replace("T"," ")[:16])}</small><p>{esc(row["old_value"])} → {esc(row["new_value"])}</p></div>' for row in history)+'</section>'
         created_animation=created_celebration_html('ppm_calendar_created')
@@ -15174,7 +15242,7 @@ class App(BaseHTTPRequestHandler):
                 c.execute("UPDATE calendar_events SET deleted_at=?,deleted_by=?,updated_at=? WHERE id=?",(stamp,user["id"],stamp,event_id));c.execute("UPDATE calendar_event_notifications SET status='annullato' WHERE event_id=? AND status IN ('programmato','in_invio')",(event_id,));calendar_add_history(c,event_id,user["id"],"Eliminazione","","Cestino",stamp)
             elif action=="ripristina":c.execute("UPDATE calendar_events SET deleted_at=NULL,deleted_by=NULL,updated_at=?,updated_by=? WHERE id=?",(stamp,user["id"],event_id));calendar_add_history(c,event_id,user["id"],"Ripristino","Cestino","Attivo",stamp)
             elif action=="elimina-definitiva":
-                if user["role"]!="admin" or form.get("confirm")!="ELIMINA DEFINITIVAMENTE":return self.send_error(403,"Conferma amministratore mancante")
+                if not has_admin_rights(user) or form.get("confirm")!="ELIMINA DEFINITIVAMENTE":return self.send_error(403,"Conferma amministratore mancante")
                 c.execute("DELETE FROM calendar_events WHERE id=? AND deleted_at IS NOT NULL",(event_id,));return self.redirect("/calendario/cestino")
             elif action=="collega-pratica":
                 if event["event_type"] not in ("Ritiro","Ritiro in sede"):return self.send_error(400,"Azione non valida per questo tipo di evento")
@@ -15187,7 +15255,7 @@ class App(BaseHTTPRequestHandler):
                 calendar_add_history(c,event_id,user["id"],"Collegamento pratica","",practice["practice_number"],stamp)
                 resolve_cycle_reservation(c,event_id,practice["id"],user["id"],stamp)
             elif action=="scollega-pratica":
-                if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può scollegare la pratica")
+                if not has_admin_rights(user):return self.send_error(403,"Solo un amministratore può scollegare la pratica")
                 if form.get("confirm")!="SCOLLEGA":return self.send_error(400,"Conferma mancante")
                 c.execute("UPDATE calendar_events SET linked_practice_id=NULL,updated_at=?,updated_by=? WHERE id=?",(stamp,user["id"],event_id))
                 calendar_add_history(c,event_id,user["id"],"Scollegamento pratica",str(event["linked_practice_id"] or ""),"",stamp)
@@ -15456,7 +15524,7 @@ class App(BaseHTTPRequestHandler):
     def route_locations_page(self,user):
         with db() as c:
             locations=c.execute("SELECT * FROM company_locations WHERE active=1 ORDER BY name").fetchall()
-        is_admin=user["role"]=="admin"
+        is_admin=has_admin_rights(user)
         def address_field(loc_id,current_address,current_lat,current_lng):
             uid=f"loc{loc_id}" if loc_id else "locNew"
             lat_val="" if current_lat is None else current_lat
@@ -15476,7 +15544,7 @@ class App(BaseHTTPRequestHandler):
         self.send_html(layout("Sedi aziendali",body,user))
 
     def save_route_location(self,user):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono modificare le sedi aziendali.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono modificare le sedi aziendali.")
         f=self.form(); stamp=now()
         name=f.get("name","").strip()
         address=f.get("address","").strip()
@@ -15693,7 +15761,7 @@ class App(BaseHTTPRequestHandler):
         with db() as c:
             row=c.execute("SELECT * FROM calendar_event_comments WHERE id=? AND event_id=?",(comment_id,event_id)).fetchone()
             if not row:return self.send_error(404)
-            if row["user_id"]!=user["id"] and user["role"]!="admin":return self.send_error(403)
+            if row["user_id"]!=user["id"] and not has_admin_rights(user):return self.send_error(403)
             stamp=now()
             if action=="modifica":
                 message=self.form().get("message","").strip()[:2000]
@@ -15704,7 +15772,7 @@ class App(BaseHTTPRequestHandler):
 
     def calendar_trash(self,user):
         with db() as c:rows=c.execute("SELECT e.*,u.display_name FROM calendar_events e LEFT JOIN users u ON u.id=e.deleted_by WHERE e.deleted_at IS NOT NULL ORDER BY e.deleted_at DESC").fetchall()
-        cards=''.join(f'''<article class="section"><h2>{esc(row['title'])}</h2><p class="sub">Eliminato {esc(row['deleted_at'].replace('T',' ')[:16])} da {esc(row['display_name'] or 'Sistema')}</p><div class="actions"><a class="btn ghost" href="/calendario/{row['id']}?tab=storico">Storico</a><form method="post" action="/calendario/{row['id']}/ripristina"><button class="btn">Ripristina</button></form>{f'<form method="post" action="/calendario/{row["id"]}/elimina-definitiva" onsubmit="return confirm(\'Conferma definitiva: i dati non saranno recuperabili. Continuare?\')"><input type="hidden" name="confirm" value="ELIMINA DEFINITIVAMENTE"><button class="btn danger-btn">Elimina definitivamente</button></form>' if user['role']=='admin' else ''}</div></article>''' for row in rows) or '<section class="section empty-state">Il cestino è vuoto.</section>'
+        cards=''.join(f'''<article class="section"><h2>{esc(row['title'])}</h2><p class="sub">Eliminato {esc(row['deleted_at'].replace('T',' ')[:16])} da {esc(row['display_name'] or 'Sistema')}</p><div class="actions"><a class="btn ghost" href="/calendario/{row['id']}?tab=storico">Storico</a><form method="post" action="/calendario/{row['id']}/ripristina"><button class="btn">Ripristina</button></form>{f'<form method="post" action="/calendario/{row["id"]}/elimina-definitiva" onsubmit="return confirm(\'Conferma definitiva: i dati non saranno recuperabili. Continuare?\')"><input type="hidden" name="confirm" value="ELIMINA DEFINITIVAMENTE"><button class="btn danger-btn">Elimina definitivamente</button></form>' if has_admin_rights(user) else ''}</div></article>''' for row in rows) or '<section class="section empty-state">Il cestino è vuoto.</section>'
         self.send_html(layout("Cestino calendario",f'<main class="wrap"><div class="titlebar"><h1>Cestino calendario</h1><a class="btn ghost" href="/calendario">Calendario</a></div><div class="grid">{cards}</div></main>',user))
 
     def cremation_schedule(self,user):
@@ -18051,7 +18119,7 @@ class App(BaseHTTPRequestHandler):
         try:quantity=int(requested)
         except (TypeError,ValueError):quantity=draft["quantity"] if draft else 1
         quantity=max(1,min(999,quantity));recipient=settings["order_recipient_email"].strip();subject,preview=render_order_email(987654,settings);preview_template=preview.replace("987654","__QUANTITY__")
-        invalid=not valid_email_address(recipient);is_admin=user["role"]=="admin"
+        invalid=not valid_email_address(recipient);is_admin=has_admin_rights(user)
         if result=="inviato":flash='<div class="flash">Ordine inviato correttamente.</div>'
         elif result=="fallito":flash=f'<div class="flash warning"><b>Invio non riuscito.</b> {esc((failed["error_message"] if failed else "Riprova tra poco."))}</div>'
         else:flash=""
@@ -18087,7 +18155,7 @@ class App(BaseHTTPRequestHandler):
         self.send_html(layout("Storico ordini",body,user))
 
     def order_settings_page(self,user,draft=None,error=""):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono modificare le impostazioni degli ordini.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono modificare le impostazioni degli ordini.")
         with db() as c:settings=order_email_settings(c)
         if draft is not None:settings={**settings,**draft}
         error_html=f'<div class="flash warning">{esc(error)}</div>' if error else ''
@@ -19123,7 +19191,7 @@ class App(BaseHTTPRequestHandler):
         return self.redirect(safe_return_path(form.get("return_to"),"/il-mio-profilo"))
 
     def save_order_settings(self,user):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono modificare le impostazioni degli ordini.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono modificare le impostazioni degli ordini.")
         form=self.form();recipient=form.get("order_recipient_email","").strip().lower();subject=form.get("order_email_subject","").strip();template=form.get("order_email_template","").strip();signature=form.get("order_email_signature","").strip();sender_name=form.get("order_sender_name","").strip();phone=form.get("order_phone","").strip();default_notes=form.get("order_default_notes","").strip()
         values={"order_recipient_email":recipient,"order_email_subject":subject,"order_email_template":template,"order_email_signature":signature,"order_sender_name":sender_name,"order_phone":phone,"order_default_notes":default_notes}
         if not valid_email_address(recipient):
@@ -19322,6 +19390,8 @@ class App(BaseHTTPRequestHandler):
         html=[]
         for r in rows:
             code=str(r['practice_number'] or '')
+            is_trashed="deleted_at" in r.keys() and bool(r["deleted_at"])
+            if is_trashed and "original_practice_number" in r.keys() and r["original_practice_number"]:code=str(r["original_practice_number"])
             code_cls='practice-code-cr' if code.startswith('CR-') else 'practice-code-sm' if code.startswith('SM-') else ''
             collaborator_code=collaborator_codes.get(int(r["collaborator_id"])) if "collaborator_id" in r.keys() and r["collaborator_id"] else ""
             sigla_prefix=f"{esc(collaborator_code)} " if collaborator_code else ""
@@ -19373,7 +19443,11 @@ class App(BaseHTTPRequestHandler):
             practice_url=f'/pratiche/{r["id"]}?return_to={quote(self.path,safe="")}'
             provenance=esc(r["provenance"] if "provenance" in r.keys() and r["provenance"] else "-")
             delete_cell=f'''<form onclick="event.stopPropagation()" method="post" action="/pratiche/{r['id']}/elimina" onsubmit="return confirm('Spostare questa pratica nel Cestino? Potrai ripristinarla in seguito.')"><button class="btn danger-btn" type="submit">Elimina</button></form>'''
-            html.append(f'<tr class="practice-row-link {avatar_cls}" data-practice-id="{r["id"]}" {row_open_attrs(practice_url,f"Apri pratica {code}")}><td>{animal_cell}</td><td>{age_cell}</td><td>{owner}<br><small>{esc(r["owner_phone"])}</small></td><td>{esc(recovery_date)}</td><td><a href="{practice_url}"><b class="{code_cls}">{esc(code)}</b></a></td><td>{vet_label}</td><td><b>{provenance}</b></td><td>{esc(r["destination_branch"])}</td><td>{self.tag_controls(r)}</td><td>{notes_cell}</td><td>{urn_cell}</td><td><b>{paid_cell}</b></td><td>{invoice_cell}</td>{financial_cells}<td>{self.status_badges(r)}</td><td>{delete_cell}</td></tr>')
+            trashed_badge=""
+            if is_trashed:
+                with db() as label_conn:trashed_badge="<br>"+deleted_practice_label(label_conn,r)
+                delete_cell=""
+            html.append(f'<tr class="practice-row-link {avatar_cls}" data-practice-id="{r["id"]}" {row_open_attrs(practice_url,f"Apri pratica {code}")}><td>{animal_cell}</td><td>{age_cell}</td><td>{owner}<br><small>{esc(r["owner_phone"])}</small></td><td>{esc(recovery_date)}</td><td><a href="{practice_url}"><b class="{code_cls}">{esc(code)}</b></a>{trashed_badge}</td><td>{vet_label}</td><td><b>{provenance}</b></td><td>{esc(r["destination_branch"])}</td><td>{self.tag_controls(r)}</td><td>{notes_cell}</td><td>{urn_cell}</td><td><b>{paid_cell}</b></td><td>{invoice_cell}</td>{financial_cells}<td>{self.status_badges(r)}</td><td>{delete_cell}</td></tr>')
         return ''.join(html)
 
     def recent_practice_cards_html(self,rows):
@@ -19435,7 +19509,8 @@ class App(BaseHTTPRequestHandler):
         return f'<div class="recent-practice-list">{"".join(cards)}</div>'
 
     def archive_home(self,user):
-        body='''<main class="wrap"><div class="titlebar"><div><h1>ARCHIVIO</h1><div class="sub">Scegli cosa vuoi consultare.</div></div></div><section class="grid stats"><a class="card stat" href="/archivio/pratiche"><span>Pratiche</span><b>-</b></a><a class="card stat" href="/archivio/clienti"><span>Anagrafica clienti</span><b>-</b></a><a class="card stat" href="/cestino"><span>Cestino</span><b>-</b></a></section></main>'''
+        supervisor_card='<a class="card stat" href="/pratiche-d-cancellate"><span>Pratiche D cancellate</span><b>-</b></a>' if is_supervisor(user) else ''
+        body='''<main class="wrap"><div class="titlebar"><div><h1>ARCHIVIO</h1><div class="sub">Scegli cosa vuoi consultare.</div></div></div><section class="grid stats"><a class="card stat" href="/archivio/pratiche"><span>Pratiche</span><b>-</b></a><a class="card stat" href="/archivio/clienti"><span>Anagrafica clienti</span><b>-</b></a><a class="card stat" href="/cestino"><span>Cestino</span><b>-</b></a>'''+supervisor_card+'''</section></main>'''
         self.send_html(layout("Archivio",body,user))
 
     def clients_archive(self,user):
@@ -19527,7 +19602,7 @@ class App(BaseHTTPRequestHandler):
             return self.send_json({"ok":True,"zip":""})
 
     def api_address_suggestions(self,user):
-        if user["role"]!="admin":return self.send_json({"ok":False,"error":"Solo gli amministratori possono modificare le sedi."},403)
+        if not has_admin_rights(user):return self.send_json({"ok":False,"error":"Solo gli amministratori possono modificare le sedi."},403)
         q=(parse_qs(urlparse(self.path).query).get("q",[""])[0] or "").strip()
         results=route_service.search_address_suggestions(q,limit=5)
         return self.send_json({"ok":True,"results":results})
@@ -19710,7 +19785,7 @@ class App(BaseHTTPRequestHandler):
         promemoria=q.get("promemoria",[""])[0].strip()
         event_date_sql=dashboard_practice_date_sql(dashboard_event,"practices") if dashboard_event and dashboard_event!="da_consegnare" else ""
         event_select=f", {event_date_sql} AS dashboard_event_date" if event_date_sql else ""
-        sql="FROM practices WHERE (deleted_at IS NULL OR deleted_at='')"; args=[]
+        sql=f"FROM practices WHERE {practice_alive_sql(user)}"; args=[]
         if term:
             like=like_term(term)
             sql+=" AND (UNACCENT(practice_number) LIKE ? OR UNACCENT(animal_name) LIKE ? OR UNACCENT(owner_first_name||' '||owner_last_name) LIKE ? OR UNACCENT(owner_phone) LIKE ? OR UNACCENT(owner_phone_2) LIKE ? OR UNACCENT(microchip) LIKE ? OR UNACCENT(clinic_name) LIKE ? OR UNACCENT(veterinarian_name) LIKE ? OR UNACCENT(collaborator_name) LIKE ? OR UNACCENT(CAST(ddt_number AS TEXT)) LIKE ?)"
@@ -19802,7 +19877,7 @@ class App(BaseHTTPRequestHandler):
         blocks=[]
         archive_financial_headers='<th>Totale W</th><th>Totale D</th><th>Acconto</th><th>Rimanenza</th>'
         def month_table_html(month_items):
-            return f'''<div class="tablebox dashboard-table-scroll archive-tablebox"><table class="practice-list-table"><thead><tr><th>Animale</th><th>Età</th><th>Proprietario</th><th>Data recupero</th><th>Codice pratica</th><th>Veterinario</th><th>Sede</th><th>Etichetta</th><th>Note</th><th>Urna</th><th>Totale pagato</th><th>Fattura</th>{archive_financial_headers}<th>Stati</th><th>Azione</th></tr></thead><tbody>{self.practice_rows(month_items,True,selectable=user['role']=='admin')}</tbody></table></div>'''
+            return f'''<div class="tablebox dashboard-table-scroll archive-tablebox"><table class="practice-list-table"><thead><tr><th>Animale</th><th>Età</th><th>Proprietario</th><th>Data recupero</th><th>Codice pratica</th><th>Veterinario</th><th>Sede</th><th>Etichetta</th><th>Note</th><th>Urna</th><th>Totale pagato</th><th>Fattura</th>{archive_financial_headers}<th>Stati</th><th>Azione</th></tr></thead><tbody>{self.practice_rows(month_items,True,selectable=has_admin_rights(user))}</tbody></table></div>'''
         if fragment_key is not None:
             return self.send_html(month_table_html(groups.get(fragment_key,[])))
         collapsed_months=set(parse_preference_list(load_preferences(user["id"]).get("archive_collapsed_months","")))
@@ -19835,7 +19910,7 @@ class App(BaseHTTPRequestHandler):
         select_button=''
         select_bar=''
         deleted_flash=''
-        if user["role"]=="admin":
+        if has_admin_rights(user):
             select_button='<button class="btn ghost" type="button" onclick="archiveStartSelection(this)">Seleziona</button>' if total_rows else ''
             select_bar='''<div class="disposal-select-bar archive-select-bar"><span class="disposal-select-count"><span data-archive-count>0 pratiche selezionate</span><small>Tocca le pratiche da eliminare. I mesi chiusi si aprono con +.</small></span><button class="btn ghost" type="button" onclick="archiveCancelSelection(this)">Annulla</button><button class="btn danger-btn" type="button" data-archive-submit disabled onclick="archiveSubmitSelection(this)">Elimina selezionate</button></div><form id="archiveSelectionForm" method="post" action="/pratiche/elimina-blocco/anteprima" hidden><input type="hidden" name="practice_ids" value=""></form>'''
             done=q.get("eliminate",[""])[0]
@@ -19896,12 +19971,12 @@ class App(BaseHTTPRequestHandler):
               <div class="actions" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px">{actions}</div></article>'''
         pending_html=''.join(card(r) for r in pending) or '<section class="section empty-state">Nessuna richiesta da confermare. Quando un veterinario ne invia una la trovi qui.</section>'
         freezer_html=''.join(
-            f'<li><b>{esc(row["clinic"])}</b>: {row["n"]} animal{"e" if row["n"]==1 else "i"} in congelatore (nessuna fretta){' · <a href="/portale-partner">pianifica lo svuotamento</a>' if user["role"]=="admin" else ""}</li>' for row in freezer)
+            f'<li><b>{esc(row["clinic"])}</b>: {row["n"]} animal{"e" if row["n"]==1 else "i"} in congelatore (nessuna fretta){' · <a href="/portale-partner">pianifica lo svuotamento</a>' if has_admin_rights(user) else ""}</li>' for row in freezer)
         recent_rows=''.join(
             f'<tr><td>{esc(r["request_code"])}</td><td>{esc(r["clinic_label"])}</td><td>{esc(r["animal_name"] or r["species"])}{" · <b>URGENTE</b>" if r["urgent"] else ""}</td><td>{esc(partner_service.public_status_label(r["public_status"],r["mode"]))}</td><td>{f'<a href="/calendario/{r["calendar_event_id"]}">Evento</a>' if r["calendar_event_id"] else "-"}{f' · <a href="/pratiche/{r["practice_id"]}">Pratica</a>' if r["practice_id"] else ""}</td></tr>'
             for r in recent) or '<tr><td colspan="5" class="sub">Nessuna richiesta.</td></tr>'
         admin_link='<a class="btn ghost" href="/portale-veterinari#partnerLinkCard">Link per i veterinari</a>'
-        body=f'''<main class="wrap">{portal_tabs_html("richieste",len(pending),user["role"]=="admin")}<div class="titlebar"><div><h1>Richieste dal portale</h1><p class="sub">Richieste dei veterinari da confermare. Si aggiorna da sola e ti avvisa quando ne arriva una nuova.</p></div>{admin_link}</div>
+        body=f'''<main class="wrap">{portal_tabs_html("richieste",len(pending),has_admin_rights(user))}<div class="titlebar"><div><h1>Richieste dal portale</h1><p class="sub">Richieste dei veterinari da confermare. Si aggiorna da sola e ti avvisa quando ne arriva una nuova.</p></div>{admin_link}</div>
           <h2 class="portal-h2">Da confermare <span class="portal-count">{len(pending)}</span></h2>{pending_html}
           {f'<h2 class="portal-h2">In congelatore</h2><section class="section"><ul>{freezer_html}</ul></section>' if freezer_html else ''}
           <section class="tablebox" style="margin-top:22px"><h2>Ultime richieste gestite</h2><table><thead><tr><th>Codice</th><th>Clinica</th><th>Animale</th><th>Stato</th><th></th></tr></thead><tbody>{recent_rows}</tbody></table></section></main>'''
@@ -19918,10 +19993,10 @@ class App(BaseHTTPRequestHandler):
             utente <b>{esc(partner_service.DEMO_USERNAME)}</b> · password <b>{esc(partner_service.DEMO_PASSWORD)}</b>.
             Le richieste che crei da lì arrivano davvero sul calendario (con la scritta PORTALE (PROVA)).</p>''' if has_demo else "")
         admin_actions=('<div class="actions" style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px"><a class="btn ghost" href="/portale-partner">Cliniche e utenti</a><a class="btn ghost" href="/portale-partner/listino">Listino preventivi</a></div>'
-                       if user["role"]=="admin" else "")
+                       if has_admin_rights(user) else "")
         stats=''.join(f'<div class="portal-stat"><b>{value}</b><span>{label}</span></div>' for value,label in (
             (real_clinics,"Cliniche attive"),(summary["pending"],"Richieste da confermare"),(freezer,"Animali in congelatore")))
-        body=f'''<main class="wrap">{portal_tabs_html("portale",summary["pending"],user["role"]=="admin")}
+        body=f'''<main class="wrap">{portal_tabs_html("portale",summary["pending"],has_admin_rights(user))}
           <div class="titlebar"><div><h1>Il portale dei veterinari</h1><p class="sub">Quello che vedono le cliniche partner: richieste di ritiro, stati in tempo reale, preventivo.</p></div></div>
           <div class="portal-stats">{stats}</div>
           <section class="section"><h2>Guardalo come lo vede il veterinario</h2>
@@ -19939,7 +20014,7 @@ class App(BaseHTTPRequestHandler):
         self.send_json({**summary,"items":items})
 
     def portal_partner_page(self,user,error=""):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono gestire il portale partner.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono gestire il portale partner.")
         query=parse_qs(urlparse(getattr(self,"path","")).query)
         notice="Operazione completata." if (query.get("ok") or [""])[0]=="1" else ""
         with db() as c:
@@ -20009,7 +20084,7 @@ class App(BaseHTTPRequestHandler):
         self.send_html(layout("Portale partner",body,user))
 
     def portal_quote_pricelist_page(self,user,error="",form=None):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono modificare il listino.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono modificare il listino.")
         query=parse_qs(urlparse(getattr(self,"path","")).query)
         notice="Listino salvato." if (query.get("ok") or [""])[0]=="1" else ("Listino ripristinato ai prezzi di partenza." if (query.get("ok") or [""])[0]=="2" else "")
         with db() as c:
@@ -20061,7 +20136,7 @@ class App(BaseHTTPRequestHandler):
         self.send_html(layout("Listino preventivi",body,user))
 
     def portal_quote_pricelist_save(self,user):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono modificare il listino.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono modificare il listino.")
         form=self.form()
         if form.get("reset")=="1":
             with db() as c:c.execute("DELETE FROM settings WHERE key=?",(quote_service.SETTINGS_KEY,))
@@ -20075,7 +20150,7 @@ class App(BaseHTTPRequestHandler):
         self.redirect("/portale-partner/listino?ok=1")
 
     def portal_partner_action(self,user,action,target_id=None):
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono gestire il portale partner.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono gestire il portale partner.")
         f=self.form()
         flag=lambda name:f.get(name)=="1"
         try:
@@ -20126,7 +20201,7 @@ class App(BaseHTTPRequestHandler):
             rows.append(f'''<tr><td><a href="/veterinari/{v['id']}"><b>{esc(v['short_name'] or v['clinic_name'])}</b></a><br><small>{esc(v['clinic_name'])}</small></td><td>{esc(v['address'])}<br><small>{esc(v['city'])}</small></td><td>{esc(v['phone'])}</td><td>{available_badge} <span class="badge tag-blue">{used} usati</span></td><td><a class="btn ghost" href="/veterinari/{v['id']}">Apri</a></td></tr>''')
         rows_html=''.join(rows) or '<tr><td colspan="5" class="sub">Nessun veterinario trovato.</td></tr>'
         filter_opts=''.join(f'<option {"selected" if voucher_filter==x else ""}>{x}</option>' for x in ["","Maturati","Usati","Senza buoni"])
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Veterinari</h1><div class="sub">Anagrafiche strutture veterinarie e buoni.</div></div>{'<a class="btn ghost" href="/portale-partner">Portale partner</a>' if user["role"]=="admin" else ""}</div><form class="section" method="get"><div class="fields"><div class="field"><label>Ricerca veterinario</label><input name="q" value="{esc(term)}" placeholder="Nome, indirizzo, comune, telefono"></div><div class="field"><label>Filtro buoni</label><select name="buoni">{filter_opts}</select></div></div><button class="btn" style="margin-top:12px">Filtra</button></form><div style="height:14px"></div><section class="section collapsible"><h2>LISTA VETERINARI</h2><div class="tablebox"><table><thead><tr><th>Veterinario</th><th>Indirizzo</th><th>Telefono</th><th>Buoni</th><th>Azione</th></tr></thead><tbody>{rows_html}</tbody></table></div></section><div style="height:14px"></div><section class="section collapsible collapsed"><h2>Aggiungi veterinario</h2><form method="post"><div class="fields"><div class="field"><label>Nome breve</label><input name="short_name" placeholder="Es. DEL PERO"></div><div class="field"><label>Nome completo</label><input name="clinic_name"></div><div class="field full"><label>Indirizzo</label><input name="address"></div><div class="field"><label>Comune</label><input name="city"></div><div class="field"><label>Telefono</label><input name="phone"></div><div class="field"><label>Medico</label><input name="doctor_name"></div><div class="field full"><label>Note</label><input name="notes"></div></div><button class="btn" style="margin-top:12px">Aggiungi veterinario</button></form></section></main>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Veterinari</h1><div class="sub">Anagrafiche strutture veterinarie e buoni.</div></div>{'<a class="btn ghost" href="/portale-partner">Portale partner</a>' if has_admin_rights(user) else ""}</div><form class="section" method="get"><div class="fields"><div class="field"><label>Ricerca veterinario</label><input name="q" value="{esc(term)}" placeholder="Nome, indirizzo, comune, telefono"></div><div class="field"><label>Filtro buoni</label><select name="buoni">{filter_opts}</select></div></div><button class="btn" style="margin-top:12px">Filtra</button></form><div style="height:14px"></div><section class="section collapsible"><h2>LISTA VETERINARI</h2><div class="tablebox"><table><thead><tr><th>Veterinario</th><th>Indirizzo</th><th>Telefono</th><th>Buoni</th><th>Azione</th></tr></thead><tbody>{rows_html}</tbody></table></div></section><div style="height:14px"></div><section class="section collapsible collapsed"><h2>Aggiungi veterinario</h2><form method="post"><div class="fields"><div class="field"><label>Nome breve</label><input name="short_name" placeholder="Es. DEL PERO"></div><div class="field"><label>Nome completo</label><input name="clinic_name"></div><div class="field full"><label>Indirizzo</label><input name="address"></div><div class="field"><label>Comune</label><input name="city"></div><div class="field"><label>Telefono</label><input name="phone"></div><div class="field"><label>Medico</label><input name="doctor_name"></div><div class="field full"><label>Note</label><input name="notes"></div></div><button class="btn" style="margin-top:12px">Aggiungi veterinario</button></form></section></main>'''
         self.send_html(layout("Veterinari",body,user))
 
     def veterinarian_detail(self,user,vet_id):
@@ -20616,7 +20691,7 @@ class App(BaseHTTPRequestHandler):
             if p and p.get('id') else ""
         )
         creation_payment_fields=f'''<section class="section hidden" id="creationPaymentSection"><h2>Pagamento</h2><p class="sub">Ogni importo è indipendente: compila solo D, solo W, o entrambi. Il circuito D non richiede il metodo di pagamento. Se per lo stesso incasso compili sia D che W, viene registrato solo D.</p><div class="fields" id="paymentEstremiRow"></div><div class="fields" id="paymentTotaleWRow"></div>{macro_field_group("acconto","W","Acconto W")}{macro_field_group("saldo","W","Saldo/Rimanenza W")}{channel_payment_buttons("W")}<div class="fields" id="paymentInvoiceRow"></div><div class="payment-macroarea"><div class="fields" id="paymentTotaleDRow"></div>{macro_field_group("acconto","D","Acconto D",show_method=False)}{macro_field_group("saldo","D","Rimanenza D",show_method=False)}{channel_payment_buttons("D")}</div>{payment_extra_trigger_html}</section>'''
-        if user is None or user["role"]=="admin":
+        if user is None or has_admin_rights(user):
             operator_field=f'''<div class="field"><label>Operatore *</label><select name="operator_name" required><option value="">Seleziona operatore</option><option {selected('operator_name','SERENA')}>SERENA</option><option {selected('operator_name','ALESSIO')}>ALESSIO</option><option {selected('operator_name','FILIPPO')}>FILIPPO</option><option {selected('operator_name','GIANLUCA')}>GIANLUCA</option></select></div>'''
         else:
             operator_display=raw('operator_name') or user['display_name'].upper()
@@ -21219,7 +21294,7 @@ class App(BaseHTTPRequestHandler):
         return ""
 
     def whatsapp_diagnostics(self,user):
-        if user["role"] != "admin":
+        if not has_admin_rights(user):
             return self.send_error(403)
         token=os.environ.get("WHATSAPP_ACCESS_TOKEN","").strip()
         phone_id=os.environ.get("WHATSAPP_PHONE_NUMBER_ID","").strip()
@@ -22311,7 +22386,7 @@ class App(BaseHTTPRequestHandler):
         payment_draft=lambda: {**d,"economic_at":economic_at,**{name:f.get(name,"") for name in MACRO_PAYMENT_RAW_FIELD_NAMES}}
         creation_balance_token=f.get("balance_idempotency_key","").strip()
         creation_balance_key=f"practice-create:{creation_balance_token}" if creation_balance_token else ""
-        if user["role"]!="admin": d["operator_name"]=user["display_name"].upper()
+        if not has_admin_rights(user): d["operator_name"]=user["display_name"].upper()
         error=self.validation_error(d)
         if error: return self.new_page(user,draft=payment_draft(),error=error,error_field=self.validation_error_field(d))
         microchip_field=dog_microchip_missing_field(d)
@@ -22401,7 +22476,7 @@ class App(BaseHTTPRequestHandler):
         remaining columns — added to diagnose a production report of a
         deposit_final figure inconsistent with both tables, without needing
         direct DB shell access. No writes, no side effects."""
-        if user["role"]!="admin":return self.send_error(403,"Solo gli amministratori possono vedere questa pagina.")
+        if not has_admin_rights(user):return self.send_error(403,"Solo gli amministratori possono vedere questa pagina.")
         with db() as c:
             practice=c.execute("SELECT * FROM practices WHERE id=?",(pid,)).fetchone()
             if not practice:return self.send_error(404)
@@ -22430,6 +22505,11 @@ class App(BaseHTTPRequestHandler):
             whatsapp_msg=c.execute("SELECT * FROM whatsapp_messages WHERE practice_id=? AND message_type='ringraziamento' ORDER BY created_at DESC LIMIT 1",(pid,)).fetchone()
             practice_item_rows=c.execute("SELECT category,subtype,urn_catalog_id,label,price FROM practice_items WHERE practice_id=? ORDER BY category,sort_order",(pid,)).fetchall()
         if not p:return self.send_error(404)
+        trashed_banner=""
+        if p["deleted_at"]:
+            with db() as label_conn:label=deleted_practice_label(label_conn,p)
+            original=p["original_practice_number"] or p["practice_number"]
+            trashed_banner=f'<div class="flash error">{label} Pratica {esc(original)} nel Cestino: sola lettura. Per modificarla ripristinala dal <a href="/cestino"><b>Cestino</b></a>.</div>'
         tag_badges_raw=self.tag_badges(p)
         resend_catalog_button = f'<a class="btn ghost" href="/pratiche/{pid}/catalogo-whatsapp-conferma" style="margin-left:8px">Reinvia catalogo</a>' if p["catalog_sent"]=="Si" else ''
         tag_badges_html=('<br>'+tag_badges_raw+resend_catalog_button) if 'sub">-' not in tag_badges_raw else ''
@@ -22566,10 +22646,10 @@ class App(BaseHTTPRequestHandler):
         body=f"""{created_animation}
         <main class="wrap">
           <div class="titlebar"><div><h1>{esc(p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← Torna alla pagina precedente</a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
-          {'' if p['data_complete'] else '<div class="flash warning">Questa pratica contiene ancora dati da completare.</div>'}
+          {trashed_banner}{'' if p['data_complete'] else '<div class="flash warning">Questa pratica contiene ancora dati da completare.</div>'}
           <section class="grid practice-layout">
             <div class="grid">
-              <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div><div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div><div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div></div></div>
+              <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div><div class="kv"><small>Operatore</small><b>{esc(p['operator_name'] or '-')}</b></div><div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div><div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div></div></div>
               <div class="section"><h2>Note</h2><p>{esc(p['notes']) or '<span class="sub">Nessuna nota.</span>'}</p></div>
               {transfer_section}
               {single_discharge_section}
@@ -22626,6 +22706,7 @@ class App(BaseHTTPRequestHandler):
         return prefill
 
     def edit_page(self,user,pid,draft=None,error="",error_field=""):
+        if self.supervisor_blocked_on_trashed(user,pid):return self.redirect(f"/pratiche/{pid}")
         q=parse_qs(urlparse(getattr(self,"path","")).query);back_url=safe_return_path((q.get("return_to") or [""])[0],"/archivio/pratiche")
         with db() as c:
             p=c.execute("SELECT * FROM practices WHERE id=?",(pid,)).fetchone()
@@ -22664,6 +22745,7 @@ class App(BaseHTTPRequestHandler):
         self.send_html(layout("Modifica pratica",body,user))
 
     def practice_autosave(self,user,pid):
+        if self.supervisor_blocked_on_trashed(user,pid):return self.send_json({"ok":False,"error":"Pratica nel Cestino: sola lettura."},409)
         request=self.form()
         try:
             changes=json.loads(request.get("changes_json") or "{}")
@@ -22677,7 +22759,7 @@ class App(BaseHTTPRequestHandler):
                 if (request.get("updated_at") or "")!=(previous["updated_at"] or ""):
                     return self.send_json({"ok":False,"error":"La pratica è stata modificata da un altro dispositivo. Ricarica la pagina prima di continuare.","conflict":True},409)
                 protected={"id","practice_number","status","created_at","updated_at","created_by","deleted_at","deleted_by","ddt_number","ddt_pdf","public_token","signature_data"}
-                if user["role"]!="admin": protected=protected|{"operator_name"}
+                if not has_admin_rights(user): protected=protected|{"operator_name"}
                 submitted={key:("" if value is None else str(value)) for key,value in changes.items() if key in previous.keys() and key not in protected}
                 items_json_keys={f"{cat}_items_json" for cat in PRACTICE_ITEM_CATEGORIES}
                 items_changed=bool(items_json_keys&set(changes))
@@ -22781,6 +22863,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         self.redirect(f"/pratiche/{pid}")
 
     def edit_submit(self,user,pid):
+        if self.supervisor_blocked_on_trashed(user,pid):return self.redirect(f"/pratiche/{pid}")
         form=self.form()
         try:
             items_by_category={cat: parse_practice_items(form.get(f"{cat}_items_json",""),cat) for cat in PRACTICE_ITEM_CATEGORIES}
@@ -22818,7 +22901,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         with db() as c:
             previous=c.execute("SELECT * FROM practices WHERE id=?",(pid,)).fetchone()
             if not previous:return self.send_error(404)
-            if user["role"]!="admin": d["operator_name"]=previous["operator_name"]
+            if not has_admin_rights(user): d["operator_name"]=previous["operator_name"]
             conflict=self.invoice_conflict(c,d.get("invoice_number"),pid)
             if conflict:return self.edit_page(user,pid,draft=draft_with_date(),error=f'Numero fattura già usato nella pratica {conflict["practice_number"]}')
             # payment_status is no longer settable through this form (the
@@ -23780,6 +23863,39 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         body=f'''<main class="wrap"><section class="section danger"><h1>Sposta pratica nel Cestino</h1><p class="danger-note">La pratica {esc(p["practice_number"])} non verra cancellata definitivamente. Sara nascosta da Dashboard e Archivio e potra essere ripristinata dal Cestino.</p><div class="actions"><form method="post" action="/pratiche/{pid}/elimina" onsubmit="return confirm('Spostare questa pratica nel Cestino?')"><button class="btn danger-btn">Sposta nel Cestino</button></form><a class="btn ghost" href="/pratiche/{pid}">Annulla</a></div></section></main>'''
         self.send_html(layout("Sposta nel Cestino", body, user))
 
+    def supervisor_blocked_on_trashed(self,user,pid):
+        """Il Supervisore vede le pratiche D cancellate in sola lettura: per
+        modificarle vanno prima ripristinate dal Cestino."""
+        if not is_supervisor(user):return False
+        with db() as c:
+            row=c.execute("SELECT deleted_at FROM practices WHERE id=?",(pid,)).fetchone()
+        return bool(row and row["deleted_at"])
+
+    def supervisor_deleted_page(self,user):
+        """Pagina del Supervisore: pratiche D cancellate dagli altri profili,
+        con chi le ha cancellate, quando e l'importo D. Quelle eliminate
+        definitivamente non ci sono piu' (scelta dell'utente)."""
+        if not is_supervisor(user):return self.send_error(403,"Solo il Supervisore può vedere questa pagina.")
+        with db() as c:
+            rows=c.execute(f"""SELECT p.*,u.display_name AS deleter_name,u.username AS deleter_username
+                              FROM practices p LEFT JOIN users u ON u.id=p.deleted_by
+                              WHERE {supervisor_deleted_d_sql("p")}
+                              ORDER BY p.deleted_at DESC,p.id DESC""").fetchall()
+        items=[]
+        total=0.0
+        for r in rows:
+            amount=money_value(r["total_text"]);total+=amount
+            number=r["original_practice_number"] or r["practice_number"]
+            owner=" ".join(x for x in (r["owner_first_name"],r["owner_last_name"]) if x).strip() or r["owner_company"] or "-"
+            who=r["deleter_name"] or r["deleter_username"] or "-"
+            url=f'/pratiche/{r["id"]}?return_to={quote("/pratiche-d-cancellate",safe="")}'
+            items.append(f'''<tr class="practice-row-link" {row_open_attrs(url,f"Apri pratica {number}")}><td><a href="{url}"><b>{esc(number)}</b></a><br><span class="badge tag-red">CANCELLATA</span></td><td>{esc(r["animal_name"] or "-")}</td><td>{esc(owner)}</td><td>{money_it(amount)} D</td><td>{esc(r["payment_status"] or "Da saldare")}</td><td>{esc(who)}</td><td>{esc(date_it(str(r["deleted_at"])[:10]))} {esc(str(r["deleted_at"])[11:16])}</td></tr>''')
+        table=''.join(items) or '<tr><td colspan="7" class="sub">Nessuna pratica D cancellata.</td></tr>'
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Pratiche D cancellate</h1><div class="sub">Pratiche con circuito D spostate nel Cestino dagli altri profili. Quelle eliminate definitivamente non compaiono più.</div></div><a class="btn ghost" href="/pratiche">Torna all'Archivio</a></div>
+        <section class="grid stats"><div class="card stat"><span>Pratiche</span><b>{len(rows)}</b></div><div class="card stat"><span>Totale D</span><b>{money_it(total)}</b></div></section>
+        <section class="section"><div class="tablebox"><table><thead><tr><th>Pratica</th><th>Animale</th><th>Proprietario</th><th>Totale D</th><th>Pagamento</th><th>Cancellata da</th><th>Quando</th></tr></thead><tbody>{table}</tbody></table></div></section></main>'''
+        self.send_html(layout("Pratiche D cancellate",body,user))
+
     def trash_page(self,user):
         with db() as c:
             rows=c.execute("SELECT * FROM practices WHERE deleted_at IS NOT NULL AND deleted_at<>'' ORDER BY deleted_at DESC, id DESC").fetchall()
@@ -23805,18 +23921,18 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         else:
             content='<section class="section empty-state">Il Cestino e vuoto.</section>'
         empty_html=''
-        if rows and user["role"]=="admin":
+        if rows and has_admin_rights(user):
             q=parse_qs(urlparse(getattr(self,"path","")).query)
             empty_html=f'''<section class="section collapsible collapsed trash-empty"><h2>Svuota cestino</h2><p class="sub"><b>Elimina definitivamente tutte le {len(rows)} pratiche nel Cestino</b>, con i loro DDT, messaggi e movimenti in Bilanci. L'operazione <b>non si può annullare</b>: dopo non si possono più ripristinare. Attenzione: se i backup notturni non sono attivi, non resta nessuna copia.</p><form method="post" action="/cestino/svuota" onsubmit="return confirm('Eliminare definitivamente tutte le {len(rows)} pratiche nel Cestino? Non si potrà tornare indietro.')"><input type="hidden" name="expected_count" value="{len(rows)}"><div class="fields"><div class="field full"><label>Per confermare scrivi SVUOTA CESTINO</label><input name="confirm_empty" autocomplete="off" placeholder="SVUOTA CESTINO" required pattern="[Ss][Vv][Uu][Oo][Tt][Aa] [Cc][Ee][Ss][Tt][Ii][Nn][Oo]"></div></div><button class="btn danger-btn" style="margin-top:12px">Svuota cestino</button></form></section>'''
         if rows is not None:
             done=(parse_qs(urlparse(getattr(self,"path","")).query).get("svuotato") or [""])[0]
             if done.isdigit():content=f'<div class="flash">Cestino svuotato: {int(done)} pratiche eliminate definitivamente.</div>'+content
-        backup_link='<section class="section"><p class="sub">Non trovi una pratica nemmeno qui? Potrebbe essere stata eliminata definitivamente: cercala nei backup notturni.</p><a class="btn ghost" href="/cestino/backup">Cerca nei backup</a></section>' if user["role"]=="admin" else ''
+        backup_link='<section class="section"><p class="sub">Non trovi una pratica nemmeno qui? Potrebbe essere stata eliminata definitivamente: cercala nei backup notturni.</p><a class="btn ghost" href="/cestino/backup">Cerca nei backup</a></section>' if has_admin_rights(user) else ''
         body=f'''<main class="wrap"><div class="titlebar"><div><h1>Cestino</h1><div class="sub">Pratiche eliminate ma ancora recuperabili.</div></div><a class="btn ghost" href="/archivio/pratiche">Torna all'archivio</a></div>{content}{empty_html}{backup_link}</main>'''
         self.send_html(layout("Cestino", body, user))
 
     def snooze_backup_alert(self,user):
-        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore")
+        if not has_admin_rights(user):return self.send_error(403,"Solo un amministratore")
         form=self.form()
         days=form.get("giorni","7")
         days=int(days) if days in dict(BACKUP_SNOOZE_OPTIONS) else 7
@@ -23832,7 +23948,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         dell'utente, 27/11/2026): solo amministratori, solo lettura. Il backup
         viene scaricato sul server, aperto in sola lettura e mai copiato nel
         database reale; i dati non escono da Render."""
-        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può consultare i backup")
+        if not has_admin_rights(user):return self.send_error(403,"Solo un amministratore può consultare i backup")
         q=parse_qs(urlparse(self.path).query)
         key=(q.get("backup") or [""])[0].strip();term=(q.get("q") or [""])[0].strip()
         practice_id=(q.get("pratica") or [""])[0].strip()
@@ -24026,7 +24142,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         la stessa operazione del tasto singolo. Solo amministratore, conferma
         scritta "SVUOTA CESTINO". Ogni pratica e' in un proprio SAVEPOINT: se
         una non si puo' eliminare resta nel Cestino e le altre proseguono."""
-        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può svuotare il Cestino")
+        if not has_admin_rights(user):return self.send_error(403,"Solo un amministratore può svuotare il Cestino")
         f=self.form()
         if f.get("confirm_empty","").strip().upper()!="SVUOTA CESTINO":
             return self.error_page("Conferma mancante","Per svuotare il Cestino scrivi SVUOTA CESTINO nel campo di conferma.","/cestino")
@@ -24076,7 +24192,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         """Riepilogo (sola lettura) delle pratiche spuntate nell'Archivio:
         cosa verra' eliminato, cosa resta e quali pratiche cambiano numero.
         Nessun dato viene modificato qui."""
-        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può eliminare pratiche in blocco")
+        if not has_admin_rights(user):return self.send_error(403,"Solo un amministratore può eliminare pratiche in blocco")
         f=self.form()
         ids=parse_practice_id_list(f.get("practice_ids",""))
         if not ids:
@@ -24186,7 +24302,7 @@ document.getElementById('signatureForm').onsubmit=()=>{{document.getElementById(
         return deleted_numbers,pdf_names,len(renumber)
 
     def bulk_delete_submit(self,user):
-        if user["role"]!="admin":return self.send_error(403,"Solo un amministratore può eliminare pratiche in blocco")
+        if not has_admin_rights(user):return self.send_error(403,"Solo un amministratore può eliminare pratiche in blocco")
         f=self.form()
         ids=parse_practice_id_list(f.get("practice_ids",""))
         if f.get("confirm_delete","").strip().upper()!=BULK_DELETE_CONFIRM_WORD:

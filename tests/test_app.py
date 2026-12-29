@@ -7486,7 +7486,7 @@ class PetParadiseTests(unittest.TestCase):
     def test_wa_quick_templates_default_titles_texts_and_admin_editing(self):
         with app.db() as conn:
             admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
-            operator = conn.execute("SELECT * FROM users WHERE role!='admin' LIMIT 1").fetchone()
+            operator = conn.execute("SELECT * FROM users WHERE role='operator' LIMIT 1").fetchone()
             templates = app.wa_quick_templates(conn)
         # "Conferma presa in carico" eliminato; titoli rinominati
         self.assertEqual([t["title"] for t in templates], ["Presa in carico", "Appuntamento riconsegna", "Riconsegna effettuata in ambulatorio", "Estremi bancari", "Avviso assistita"])
@@ -9719,7 +9719,7 @@ class PetParadiseTests(unittest.TestCase):
     def test_resend_whatsapp_thanks_is_allowed_to_non_admin_staff(self):
         admin,pid=self._catalog_practice(send_catalog="Si")
         with app.db() as conn:
-            operator=conn.execute("SELECT * FROM users WHERE role!='admin' LIMIT 1").fetchone()
+            operator=conn.execute("SELECT * FROM users WHERE role='operator' LIMIT 1").fetchone()
             if operator is None:
                 conn.execute("INSERT INTO users(username,password_hash,role,must_change_password,created_at) VALUES('operatore_wa','x','operator',0,?)",(app.now(),))
                 operator=conn.execute("SELECT * FROM users WHERE username='operatore_wa'").fetchone()
@@ -10971,7 +10971,7 @@ class PetParadiseTests(unittest.TestCase):
     def test_payment_diagnostics_page_lists_every_movement_admin_only(self):
         with app.db() as conn:
             admin=conn.execute("SELECT * FROM users WHERE username='admin'").fetchone();stamp=app.now()
-            operator=conn.execute("SELECT * FROM users WHERE role!='admin' LIMIT 1").fetchone()
+            operator=conn.execute("SELECT * FROM users WHERE role='operator' LIMIT 1").fetchone()
             pid=conn.execute("""INSERT INTO practices(practice_number,request_origin,destination_branch,status,created_at,updated_at,created_by,
                                 owner_first_name,service_type,payment_status,total_text)
                                 VALUES(?,?,?,?,?,?,?,?,?,?,?)""",("CR-DIAG-PAGE","Privato","Livorno","Ritirato",stamp,stamp,admin["id"],"Nerva","Cremazione singola","Da saldare","250")).lastrowid
