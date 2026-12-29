@@ -182,8 +182,13 @@ def fake_animal(service):
     else:
         species, breed = rng.choice(DOGS + DOGS + CATS + OTHERS[:1])
     weight = {"Cane": rng.randint(4, 38), "Gatto": rng.randint(3, 7)}.get(species, 1)
-    return {"animal_name": rng.choice(PET_NAMES), "species": species, "breed": breed,
+    data = {"animal_name": rng.choice(PET_NAMES), "species": species, "breed": breed,
             "estimated_weight": str(weight), "age_years": str(rng.randint(2, 17))}
+    if species == "Cane":
+        # microchip obbligatorio per i cani alla creazione della pratica;
+        # valore finto fisso (non usa rng, cosi' il resto dei dati non cambia)
+        data["microchip"] = "380000000000000"
+    return data
 
 
 def prices(service, with_urn):
@@ -355,6 +360,8 @@ def seed_partner(h, admin):
         service = req["service_type"] if req["service_type"] != "Cremazione da decidere" else "Cremazione singola"
         animal = {"animal_name": req["animal_name"], "species": req["species"],
                   "estimated_weight": req["weight_text"].split()[0]}
+        if req["species"] == "Cane":
+            animal["microchip"] = "380000000000000"
         extra = prices(service, with_urn=False)
         total = sum(float(v) for v in extra.values())
         owner = {**owner, "owner_first_name": req["owner_first_name"], "owner_last_name": req["owner_last_name"],

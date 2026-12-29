@@ -71,7 +71,7 @@ class AnimalNameFormatTests(unittest.TestCase):
             "operator_name": "FILIPPO", "service_type": "Cremazione singola", "request_origin": "Privato",
             "provenance": "L", "owner_first_name": "Anna", "owner_last_name": "Bianchi", "owner_phone": "333",
             "owner_tax_code": "X", "owner_street": "Via", "owner_city": "Livorno", "owner_province": "LI",
-            "owner_zip": "57100", "species": "Cane", "animal_name": "MILÙ BELLA", "animal2_name": "rex",
+            "owner_zip": "57100", "species": "Cane", "microchip": "380000000000001", "animal_name": "MILÙ BELLA", "animal2_name": "rex",
         }
         form.update(changes)
         return form

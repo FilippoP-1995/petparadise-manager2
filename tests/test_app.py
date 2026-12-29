@@ -617,7 +617,7 @@ class PetParadiseTests(unittest.TestCase):
     def test_richiesta_animale_speditore_reorder_and_relabel(self):
         html = self.handler.fields_html()
         self.assertIn('<label>Servizio *</label><select name="service_type" required>', html)
-        self.assertIn('<label>Specie *</label><input name="species" value="" required>', html)
+        self.assertIn('<label>Specie *</label><input name="species" value="" required autocomplete="off" data-species-input', html)
         for expected in ('<label>Peso</label>', '<label>Anni</label>', '<label>Mesi</label>', 'name="owner_phone_note"'):
             self.assertIn(expected, html)
         species_pos = html.index('name="species"')
@@ -1905,6 +1905,134 @@ class PetParadiseTests(unittest.TestCase):
 
 
 
+
+    def test_dog_practice_requires_microchip_only_at_creation(self):
+        with app.db() as conn:
+            admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+        redirects = []; self.handler.redirect = lambda path: redirects.append(path)
+        rendered = []; self.handler.send_html = lambda content, *args: rendered.append(content)
+        self.handler.path = "/pratiche/nuova"
+        base = {"operator_name": "ALESSIO", "service_type": "Cremazione singola", "request_origin": "Privato", "destination_branch": "Livorno", "tag_da_richiamare": "Si"}
+        # Cane senza microchip: la pratica NON viene creata
+        self.handler.form = lambda: {**base, "species": "Cane", "microchip": "  "}
+        self.handler.create_practice(admin)
+        self.assertEqual(redirects, [])
+        self.assertIn("Microchip obbligatorio", rendered[-1])
+        # secondo animale cane senza microchip: bloccato anche quello
+        self.handler.form = lambda: {**base, "species": "Gatto", "animal2_name": "Rex", "animal2_species": "cane"}
+        self.handler.create_practice(admin)
+        self.assertEqual(redirects, [])
+        # Gatto senza microchip: va bene
+        self.handler.form = lambda: {**base, "species": "Gatto"}
+        self.handler.create_practice(admin)
+        self.assertEqual(len(redirects), 1)
+        # Cane con microchip di un carattere: va bene
+        self.handler.form = lambda: {**base, "species": "Cane", "microchip": "1"}
+        self.handler.create_practice(admin)
+        self.assertEqual(len(redirects), 2)
+        dog_pid = int(redirects[-1].split("/pratiche/")[1])
+        self.assertEqual(app.dog_microchip_missing_field({"species": "Cane", "microchip": ""}), "microchip")
+        self.assertEqual(app.dog_microchip_missing_field({"species": "Cavia Peruviana", "microchip": ""}), "")
+        # il form di nuova pratica attiva la regola nel browser, quello di modifica no
+        self.handler.new_page(admin)
+        self.assertIn('id="practiceForm" data-dog-microchip-required="1"', rendered[-1])
+        self.assertIn('data-microchip-species="species"', rendered[-1])
+        self.handler.path = f"/pratiche/{dog_pid}/modifica"
+        self.handler.edit_page(admin, dog_pid)
+        self.assertIn('id="practiceForm"', rendered[-1])
+        self.assertNotIn('id="practiceForm" data-dog-microchip-required', rendered[-1])
+        self.assertIn("function ppmSetupDogMicrochipRule()", app.APP_JS)
+
+    def test_species_is_chosen_from_a_suggestion_list_with_altro(self):
+        html = self.handler.fields_html()
+        self.assertIn('name="species" value="" required autocomplete="off" data-species-input', html)
+        self.assertIn('name="animal2_species" value="" autocomplete="off" data-species-input', html)
+        js = app.APP_JS
+        self.assertIn("const PPM_SPECIES_OPTIONS=['Cane','Gatto','Cavia Peruviana','Serpente','Coniglio','Criceto','Pappagallo','Tartaruga','Maiale','Capra','Uccello','Pesce'];", js)
+        self.assertIn('data-species-other="1"><b>Altro</b>', js)
+        # anche nelle righe animale dell'evento in calendario
+        add_row = js[js.index("function calendarAddRow("):]
+        add_row = add_row[:add_row.index("\n")]
+        self.assertIn('data-key="species"', add_row)
+        self.assertIn('data-species-input', add_row)
+        self.assertIn("row.querySelectorAll('[data-species-input]').forEach(ppmSetupSpeciesInput)", add_row)
+        self.assertIn("document.querySelectorAll('#practiceForm [data-species-input]').forEach(ppmSetupSpeciesInput);", js)
+
+    def test_cremation_cycle_can_be_started_in_corso_and_offers_fissa_riconsegna(self):
+        with app.db() as conn:
+            admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+            stamp = app.now()
+            cycle_id = conn.execute(
+                "INSERT INTO cremation_cycles(cycle_date,status,planned_start,planned_end,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                ("2026-07-20", "in_attesa", "09:40", "11:10", stamp, stamp),
+            ).lastrowid
+            pid = conn.execute(
+                """INSERT INTO practices(practice_number,request_origin,destination_branch,status,service_type,
+                   pickup_date,created_at,updated_at,created_by,animal_name,cremation_cycle_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                ("CR-RUN", "Privato", "Livorno", "In programma", "Cremazione singola", "2026-07-20", stamp, stamp, admin["id"], "Birba", cycle_id),
+            ).lastrowid
+            empty_id = conn.execute(
+                "INSERT INTO cremation_cycles(cycle_date,status,planned_start,planned_end,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                ("2026-07-20", "pianificato", "12:00", "13:00", stamp, stamp),
+            ).lastrowid
+
+        def render(path):
+            out = []
+            self.handler.path = path
+            self.handler.send_html = lambda content, *args: out.append(content)
+            self.handler.cremation_schedule(admin)
+            return out[-1]
+
+        def card(page):
+            start = page.rfind('<div', 0, page.index(f'data-cycle-id="{cycle_id}"'))
+            end = page.find('cremation-timeline-item', start)
+            return page[start:end] if end > 0 else page[start:]
+
+        # in attesa: "Avvia ciclo" e "Termina ciclo", niente "Fissa riconsegna"
+        for path in ("/programma-cremazioni?data=2026-07-20", "/programma-cremazioni?vista=settimana&data=2026-07-20"):
+            c = card(render(path))
+            self.assertIn(f"cremationStartCycle({cycle_id})", c)
+            self.assertIn(f"cremationCompleteCycle({cycle_id})", c)
+            self.assertNotIn(f"linked_practice_id={pid}", c)
+            self.assertIn("IN ATTESA", c)
+
+        captured = []; self.handler.send_json = lambda obj, status=200: captured.append((obj, status))
+        # un ciclo senza animali (pianificato) non si avvia
+        self.handler.cremation_start_cycle(admin, empty_id)
+        self.assertEqual(captured[-1][1], 409)
+        self.handler.cremation_start_cycle(admin, cycle_id)
+        self.assertEqual(captured[-1], ({"ok": True}, 200))
+        self.handler.cremation_start_cycle(admin, cycle_id)
+        self.assertEqual(captured[-1][1], 409)
+        with app.db() as conn:
+            row = conn.execute("SELECT status,actual_start FROM cremation_cycles WHERE id=?", (cycle_id,)).fetchone()
+            self.assertEqual(row["status"], "in_attesa")
+            self.assertTrue(row["actual_start"])
+            # l'animale non cambia stato all'avvio
+            self.assertEqual(conn.execute("SELECT status FROM practices WHERE id=?", (pid,)).fetchone()["status"], "In programma")
+        # la migrazione all'avvio non annulla l'avvio
+        app.init_db()
+        with app.db() as conn:
+            self.assertTrue(conn.execute("SELECT actual_start FROM cremation_cycles WHERE id=?", (cycle_id,)).fetchone()["actual_start"])
+
+        # in corso: etichetta IN CORSO, "Fissa riconsegna" gia' disponibile, "Termina ciclo" resta
+        for path in ("/programma-cremazioni?data=2026-07-20", "/programma-cremazioni?vista=settimana&data=2026-07-20"):
+            c = card(render(path))
+            self.assertIn("IN CORSO", c)
+            self.assertIn("cremation-cycle-running", c)
+            self.assertIn(f"/calendario/nuovo?linked_practice_id={pid}", c)
+            self.assertIn("Fissa riconsegna", c)
+            self.assertIn(f"cremationCompleteCycle({cycle_id})", c)
+            self.assertNotIn(f"cremationStartCycle({cycle_id})", c)
+
+        # termina dal ciclo in corso: l'animale passa a Da consegnare
+        self.handler.cremation_complete_cycle(admin, cycle_id)
+        self.assertEqual(captured[-1], ({"ok": True}, 200))
+        with app.db() as conn:
+            self.assertEqual(conn.execute("SELECT status FROM cremation_cycles WHERE id=?", (cycle_id,)).fetchone()["status"], "completato")
+            self.assertEqual(conn.execute("SELECT status FROM practices WHERE id=?", (pid,)).fetchone()["status"], "Da consegnare")
+        self.assertIn("function cremationStartCycle(id)", app.APP_JS)
+        self.assertIn("'/programma-cremazioni/cicli/'+id+'/avvia'", app.APP_JS)
 
     def test_collaborator_practice_gets_separate_col_numbering_and_billing_status(self):
         with app.db() as conn:
@@ -7573,7 +7701,7 @@ class PetParadiseTests(unittest.TestCase):
             urn_id = conn.execute("SELECT id FROM urns WHERE name='Standard Grande'").fetchone()["id"]
         base = {"operator_name": "SERENA", "service_type": "Cremazione singola", "request_origin": "Privato", "destination_branch": "Livorno",
                 "owner_first_name": "Anna", "owner_last_name": "Bianchi", "owner_phone": "333", "owner_tax_code": "X", "owner_street": "Via",
-                "owner_city": "Livorno", "owner_province": "LI", "owner_zip": "57100", "provenance": "L", "animal_name": "Kira", "species": "Cane",
+                "owner_city": "Livorno", "owner_province": "LI", "owner_zip": "57100", "provenance": "L", "animal_name": "Kira", "species": "Cane", "microchip": "380000000000001",
                 "price_cremation": "300", "urna_items_json": json.dumps([{"urn_catalog_id": urn_id}]),
                 "acconto_w_totale": "100", "acconto_w_data": "2026-07-20", "acconto_w_modalita": "Contanti", "balance_idempotency_key": "zero-urn-1"}
         redirects = []
@@ -7760,7 +7888,7 @@ class PetParadiseTests(unittest.TestCase):
             "operator_name": "SERENA", "service_type": "Cremazione singola", "request_origin": "Privato", "destination_branch": "Livorno",
             "owner_first_name": "Filippo", "owner_last_name": "Sivieri", "owner_phone": "3406422969", "owner_tax_code": "SVRFPP74C23G702X",
             "owner_street": "Via dei Mughetti 6", "owner_city": "Tirrenia", "owner_province": "PI", "owner_zip": "56128", "provenance": "L",
-            "animal_name": "Penelope", "species": "Cane", "price_cremation": "540", "total_text": "540",
+            "animal_name": "Penelope", "species": "Cane", "microchip": "380000000000001", "price_cremation": "540", "total_text": "540",
             "acconto_d_totale": "300", "acconto_d_data": "2026-10-11", "balance_idempotency_key": "extra-case-1"}
         self.handler.create_practice(admin)
         pid = int(redirects[-1].split("/pratiche/")[1].split("?")[0])
@@ -7835,7 +7963,7 @@ class PetParadiseTests(unittest.TestCase):
             form = {"operator_name": "SERENA", "service_type": "Cremazione singola", "request_origin": "Veterinario", "destination_branch": "Livorno",
                     "owner_veterinarian_id": str(vet_id), "owner_first_name": "Ambulatorio Veterinario Varignano Di Vera Careri",
                     "owner_company": "Ambulatorio Veterinario Varignano Di Vera Careri", "owner_phone": "0584371241", "provenance": "L",
-                    "animal_name": "Fido", "species": "Cane", "balance_idempotency_key": key}
+                    "animal_name": "Fido", "species": "Cane", "microchip": "380000000000001", "balance_idempotency_key": key}
             form.update(extra)
             self.handler.form = lambda: dict(form)
             redirects.clear();pages.clear()
@@ -8346,7 +8474,7 @@ class PetParadiseTests(unittest.TestCase):
             "destination_branch": "Livorno", "owner_first_name": "Mario", "owner_last_name": "Rossi", "owner_phone": "333123456",
             "owner_tax_code": "RSSMRA80A01H501U", "owner_street": "Via Roma 1", "owner_city": "Livorno", "owner_province": "LI", "owner_zip": "57100",
             "provenance": "L",
-            "animal_name": "Fido", "species": "Cane",
+            "animal_name": "Fido", "species": "Cane", "microchip": "380000000000001",
             "urna_items_json": json.dumps([{"urn_catalog_id": u1}, {"urn_catalog_id": u1}, {"urn_catalog_id": u2}]),
             "calco_items_json": json.dumps([
                 {"subtype": "polpastrello", "label": "Argento", "price": "20"},
@@ -8995,7 +9123,7 @@ class PetParadiseTests(unittest.TestCase):
             "operator_name": "SERENA", "status": "Ritirato", "service_type": "Cremazione singola", "request_origin": "Privato",
             "destination_branch": "Livorno", "owner_first_name": "Mario", "owner_last_name": "Rossi", "owner_phone": "333123456",
             "owner_tax_code": "RSSMRA80A01H501U", "owner_street": "Via Roma 1", "owner_city": "Livorno", "owner_province": "LI", "owner_zip": "57100",
-            "provenance": "L", "animal_name": "Fido", "species": "Cane",
+            "provenance": "L", "animal_name": "Fido", "species": "Cane", "microchip": "380000000000001",
             "urna_items_json": json.dumps([{"urn_catalog_id": urn_id, "price": "35,50"}]),
             "balance_idempotency_key": "keep-edited-price-1",
         }

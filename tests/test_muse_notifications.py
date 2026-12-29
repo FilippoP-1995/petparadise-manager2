@@ -202,6 +202,9 @@ class MuseNotificationTests(unittest.TestCase):
                 conn.execute("""INSERT INTO practices(practice_number,request_origin,destination_branch,status,created_at,updated_at,created_by,animal_name)
                                 VALUES(?,?,?,?,?,?,?,?)""", (f"CR-00003{n}", "Privato", "Livorno", "Ritirato", f"2026-12-1{n}T09:00:00", stamp, self.admin["id"], f"Animale {n}"))
             conn.execute("UPDATE practices SET deleted_at=? WHERE practice_number='CR-000035'", (stamp,))
+            # la pratica base del setUp nasce "adesso": la si porta indietro
+            # cosi' l'ordine non dipende dal giorno in cui gira il test
+            conn.execute("UPDATE practices SET created_at='2026-01-01T09:00:00' WHERE id=?", (self.pid,))
         before = self.snapshot()
         status, body = self.get_practices("/api/muse/practices?limit=2")
         self.assertEqual(status, 200)

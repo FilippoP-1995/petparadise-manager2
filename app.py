@@ -948,9 +948,10 @@ def init_db():
         cremation_cycles_existing = {row["name"] for row in c.execute("PRAGMA table_info(cremation_cycles)")}
         if "sort_order" not in cremation_cycles_existing:
             c.execute("ALTER TABLE cremation_cycles ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
-        # lo stato 'in_corso' e' stato eliminato: un ciclo passa direttamente
-        # da in_attesa a completato. Eventuali cicli rimasti a meta' (dati
-        # legacy) tornano in_attesa, senza toccare le pratiche collegate.
+        # Il vecchio stato salvato 'in_corso' e' stato eliminato: eventuali
+        # cicli legacy tornano in_attesa. Il nuovo "IN CORSO" (29/12/2026) non
+        # usa piu' questo valore ma actual_start (vedi cremation_cycle_running),
+        # quindi questa riga non tocca i cicli avviati con il nuovo pulsante.
         c.execute("UPDATE cremation_cycles SET status='in_attesa',actual_start=NULL WHERE status='in_corso'")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS user_preferences (
@@ -2576,6 +2577,13 @@ body{background:#172131;color:#e7ecf3;font-weight:400}.top{background:#111a29;bo
 .cremation-status-planned{background:#172554;color:#93c5fd}
 .cremation-status-waiting{background:#431407;color:#fb923c}
 .cremation-status-done{background:#1e293b;color:#94a3b8}
+.cremation-status-running{background:#422006;color:#facc15}
+.cremation-cycle-number.cremation-status-running{color:#facc15}
+.cremation-week-status-icon.cremation-status-running{background:#422006;color:#facc15}
+.cremation-cycle-card.cremation-cycle-running,.cremation-week-cycle-card.cremation-cycle-running{background:rgba(250,204,21,.08);border-color:rgba(250,204,21,.4);border-left-color:#facc15;box-shadow:0 0 14px rgba(250,204,21,.14)}
+.light-theme .cremation-cycle-card.cremation-cycle-running,.light-theme .cremation-week-cycle-card.cremation-cycle-running{background:rgba(250,204,21,.14);border-color:rgba(202,138,4,.45);border-left-color:#ca8a04}
+.light-theme .cremation-status-running,.light-theme .cremation-week-status-icon.cremation-status-running{background:#fef9c3;color:#854d0e}
+.light-theme .cremation-cycle-number.cremation-status-running{color:#a16207}
 .cremation-cycle-action{margin-left:auto;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .cremation-remaining{display:flex;align-items:center;gap:5px;color:#94a3b8;font-size:12px;white-space:nowrap}
 .cremation-remaining .icon{width:13px;height:13px}
@@ -2877,6 +2885,7 @@ button.calendar-tap-card:active,a.calendar-tap-card:active{transform:scale(.985)
 .calendar-animal-card.expanded .calendar-animal-card-chevron{transform:rotate(90deg)}
 .calendar-animal-card-body{display:grid;gap:8px;padding:0 16px;max-height:0;overflow:hidden;transition:max-height .25s ease}
 .calendar-animal-card.expanded .calendar-animal-card-body{max-height:420px;padding:0 16px 16px}
+.calendar-species-lookup{display:block;position:relative;min-width:0}.calendar-species-lookup input{width:100%}
 .calendar-animal-card-body input,.calendar-animal-card-body select{background:#111a27;border:1px solid #334155;border-radius:10px;padding:9px 11px;color:#e2e8f0;font-size:16px}
 .calendar-estimate-row-v2{display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid #263140;border-radius:14px;background:#161f2b;margin-bottom:8px}
 .calendar-estimate-row-v2 input{background:transparent;border:0;padding:0;color:#e2e8f0;font-size:16px}
@@ -4454,6 +4463,8 @@ function toggleCollectiveVetMode(){
 }
 
 document.addEventListener('DOMContentLoaded', function(){
+  document.querySelectorAll('#practiceForm [data-species-input]').forEach(ppmSetupSpeciesInput);
+  ppmSetupDogMicrochipRule();
   setupClientLookup();
   setupVetLookup();
   setupOriginVetLookup();
@@ -4637,6 +4648,90 @@ function ppmLookupFetcher(){
   };
 }
 function lookupHtmlState(text){ return `<div class="lookup-state">${text}</div>`; }
+// Specie dell'animale scelta da un elenco (richiesta esplicita dell'utente,
+// 29/12/2026): mentre si scrive compaiono le voci che corrispondono
+// ("ga" -> Gatto); "Altro" permette di scriverla a mano. Usato nel form
+// della pratica e nelle righe animale dell'evento in calendario.
+const PPM_SPECIES_OPTIONS=['Cane','Gatto','Cavia Peruviana','Serpente','Coniglio','Criceto','Pappagallo','Tartaruga','Maiale','Capra','Uccello','Pesce'];
+function ppmSpeciesNorm(value){return String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').trim().toLowerCase();}
+function ppmSpeciesCanonical(value){const q=ppmSpeciesNorm(value);return PPM_SPECIES_OPTIONS.find(o=>ppmSpeciesNorm(o)===q)||'';}
+function ppmSetupSpeciesInput(input){
+  if(!input||input.dataset.speciesReady)return;
+  input.dataset.speciesReady='1';
+  const panel=input.parentElement.querySelector('.lookup-results');
+  if(!panel)return;
+  ppmRegisterLookupPanel(input,panel);
+  // Un valore gia' presente che non e' nell'elenco (pratiche vecchie) resta
+  // com'e': e' trattato come "Altro".
+  if(input.value.trim()&&!ppmSpeciesCanonical(input.value))input.dataset.speciesFree='1';
+  function esc(v){return String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+  function fire(){input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));}
+  function render(){
+    if(input.dataset.speciesFree==='1'){ppmCloseLookupPanel(panel);return;}
+    const q=ppmSpeciesNorm(input.value);
+    const matches=q?PPM_SPECIES_OPTIONS.filter(o=>ppmSpeciesNorm(o).startsWith(q)||ppmSpeciesNorm(o).split(' ').some(w=>w.startsWith(q))):PPM_SPECIES_OPTIONS.slice();
+    panel.innerHTML=matches.map(o=>`<button type="button" class="lookup-item" data-species-option="${esc(o)}"><b>${esc(o)}</b></button>`).join('')
+      +'<button type="button" class="lookup-item" data-species-other="1"><b>Altro</b><small>Scrivi la specie a mano</small></button>';
+    ppmOpenLookupPanel(panel);
+  }
+  input.addEventListener('focus',render);
+  input.addEventListener('click',render);
+  input.addEventListener('input',function(e){
+    if(e.isTrusted===false&&input._ppmSpeciesPicking)return;
+    if(!input.value.trim())delete input.dataset.speciesFree;
+    render();
+  });
+  // mousedown: la scelta avviene prima che l'input perda il focus
+  panel.addEventListener('mousedown',function(e){if(e.target.closest('.lookup-item'))e.preventDefault();});
+  panel.addEventListener('click',function(e){
+    const btn=e.target.closest('.lookup-item');
+    if(!btn)return;
+    input._ppmSpeciesPicking=true;
+    if(btn.dataset.speciesOther){
+      input.dataset.speciesFree='1';
+      if(ppmSpeciesCanonical(input.value))input.value='';
+      input.placeholder='Scrivi la specie';
+    }else{
+      delete input.dataset.speciesFree;
+      input.value=btn.dataset.speciesOption;
+    }
+    ppmCloseLookupPanel(panel);
+    fire();
+    input._ppmSpeciesPicking=false;
+    if(btn.dataset.speciesOther)input.focus();
+  });
+  // Uscendo dal campo senza scegliere: se il testo corrisponde a una sola
+  // voce la si usa, altrimenti il campo si svuota (niente testo libero fuori
+  // da "Altro").
+  input.addEventListener('blur',function(){
+    setTimeout(function(){
+      if(document.activeElement===input||input.dataset.speciesFree==='1')return;
+      const typed=input.value.trim();
+      if(!typed)return;
+      let pick=ppmSpeciesCanonical(typed);
+      if(!pick){
+        const q=ppmSpeciesNorm(typed);
+        const matches=PPM_SPECIES_OPTIONS.filter(o=>ppmSpeciesNorm(o).startsWith(q));
+        pick=matches.length===1?matches[0]:'';
+      }
+      if(pick!==input.value){input._ppmSpeciesPicking=true;input.value=pick;fire();input._ppmSpeciesPicking=false;}
+      ppmCloseLookupPanel(panel);
+    },150);
+  });
+}
+// Microchip obbligatorio (almeno un carattere) quando la specie e' "Cane",
+// solo nel form di NUOVA pratica (richiesta esplicita dell'utente).
+function ppmSetupDogMicrochipRule(){
+  const form=document.querySelector('#practiceForm[data-dog-microchip-required="1"]');
+  if(!form)return;
+  const pairs=[...form.querySelectorAll('[data-microchip-species]')].map(chip=>({chip,species:form.querySelector(`[name="${chip.dataset.microchipSpecies}"]`),mark:chip.parentElement.querySelector('[data-microchip-mark]')})).filter(p=>p.species);
+  function update(){pairs.forEach(p=>{const dog=ppmSpeciesNorm(p.species.value)==='cane';p.chip.required=dog;if(p.mark)p.mark.hidden=!dog;});}
+  pairs.forEach(p=>{p.species.addEventListener('input',update);p.species.addEventListener('change',update);});
+  // prima della validazione del browser (anche dopo il ripristino di una bozza)
+  form.addEventListener('click',function(e){if(e.target.closest('button,[type="submit"]'))update();},true);
+  document.addEventListener('click',function(e){const b=e.target.closest('button[form="practiceForm"]');if(b)update();},true);
+  update();
+}
 function setupClientLookup(){
   const input=document.getElementById('clientSearch');
   const results=document.getElementById('clientResults');
@@ -6705,6 +6800,14 @@ function cremationCompleteCycle(id){
       .catch(function(){cremationSoftRefreshCycle(id);});
   },{title:'Termina ciclo',confirmLabel:'Termina ciclo'});
 }
+function cremationStartCycle(id){
+  cremationOpenConfirmModal('Confermi di avviare il ciclo? Il ciclo passera\' IN CORSO e potrai gia\' fissare la riconsegna degli animali.',function(){
+    fetch('/programma-cremazioni/cicli/'+id+'/avvia',{method:'POST',credentials:'same-origin'})
+      .then(function(res){return res.json();})
+      .then(function(data){if(!data.ok)alert(data.error||'Operazione non riuscita');cremationSoftRefreshCycle(id);})
+      .catch(function(){cremationSoftRefreshCycle(id);});
+  },{title:'Avvia ciclo',confirmLabel:'Avvia ciclo'});
+}
 function cremationRevertComplete(id){
   cremationOpenConfirmModal('Confermi di annullare il completamento? Il ciclo tornera\' in attesa e gli animali torneranno allo stato precedente.',function(){
     fetch('/programma-cremazioni/cicli/'+id+'/annulla-completamento',{method:'POST',credentials:'same-origin'})
@@ -7567,7 +7670,7 @@ function calendarTimeBlur(input,ev){
 }
 function calendarOpenTimePicker(button){const native=button.parentElement.querySelector('.calendar-native-time'),text=button.parentElement.querySelector('[data-time-entry]');native.value=/^\d{2}:\d{2}$/.test(text.value)?text.value:'';native.onchange=()=>{text.value=native.value;calendarTimeInput(text);};if(native.showPicker)native.showPicker();else native.click();}
 function calendarRenumberAnimals(){document.querySelectorAll('[data-calendar-list="animal"] .calendar-repeat-row').forEach((row,index)=>{const title=row.querySelector('.calendar-animal-title');if(title){const fallback=`ANIMALE ${index+1}`;title.dataset.fallback=fallback;if(title.dataset.hasContent!=='1')title.textContent=fallback;}const remove=row.querySelector('[data-remove-animal]');if(remove)remove.hidden=index===0;});}
-function calendarAddRow(kind,data={}){const list=document.querySelector(`[data-calendar-list="${kind}"]`);if(!list)return;const row=document.createElement('div');if(kind==='animal'){row.className='calendar-repeat-row calendar-animal-card expanded';row.innerHTML=`<div class="calendar-animal-card-summary" onclick="this.closest('.calendar-animal-card').classList.toggle('expanded')"><span class="calendar-animal-card-icon" data-animal-icon>🐾</span><div class="calendar-animal-card-main"><strong class="calendar-animal-title"></strong><small data-animal-summary-line>Tocca per completare i dati</small><span class="calendar-animal-tag" data-animal-tag hidden></span></div><button class="calendar-appt-action" data-remove-animal type="button" onclick="event.stopPropagation();this.closest('.calendar-animal-card').remove();calendarSerialize()">×</button><span class="calendar-animal-card-chevron">›</span></div><div class="calendar-animal-card-body"><input data-key="species" aria-label="Specie animale" placeholder="Specie" value="${data.species||''}"><input inputmode="decimal" placeholder="Peso kg" data-key="weight" value="${data.weight||''}"><select data-key="cremation_type" aria-label="Tipo di cremazione"><option value="">Tipo di cremazione</option><option ${data.cremation_type==='Singola'?'selected':''}>Singola</option><option ${data.cremation_type==='Collettiva'?'selected':''}>Collettiva</option><option ${data.cremation_type==='Da decidere'?'selected':''}>Da decidere</option></select><input placeholder="Nome facoltativo" data-key="name" value="${data.name||''}"></div>`;}else{row.className=`calendar-repeat-row calendar-estimate-row-v2 ${kind==='estimate'?'calendar-estimate-row':''}`;if(data.preset==='Altro')row.innerHTML=`<span class="calendar-estimate-preset">Altro</span><input class="calendar-other-description" placeholder="Descrizione" data-key="description" value="${data.description||''}"><input type="hidden" data-key="preset" value="Altro"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}">`;else if(data.preset==='Urna')row.innerHTML=`<span class="calendar-estimate-preset">Urna</span><span class="lookup" style="position:relative;display:inline-block"><input class="calendar-other-description" autocomplete="off" placeholder="Cerca urna o scrivi liberamente" data-key="description" value="${data.description||'Urna'}"><div class="lookup-results hidden"></div></span><input type="hidden" data-key="preset" value="Urna"><input type="hidden" data-key="urn_catalog_id" value="${data.urn_catalog_id||''}"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}">`;else if(data.preset)row.innerHTML=`<span class="calendar-estimate-preset">${data.preset}</span><input type="hidden" data-key="description" value="${data.preset}"><input type="hidden" data-key="preset" value="${data.preset}"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}">`;else row.innerHTML=`<input class="full-mobile" placeholder="Descrizione" data-key="description" value="${data.description||''}"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}"><button class="btn ghost" type="button" onclick="this.parentElement.remove();calendarSerialize()">×</button>`;}list.append(row);if(kind==='estimate'&&data.preset==='Urna')setupCalendarUrnRowSearch(row);row.querySelectorAll('input,select').forEach(input=>input.addEventListener('input',()=>{input.form.dataset.dirty='1';calendarSerialize();}));calendarSerialize();}
+function calendarAddRow(kind,data={}){const list=document.querySelector(`[data-calendar-list="${kind}"]`);if(!list)return;const row=document.createElement('div');if(kind==='animal'){row.className='calendar-repeat-row calendar-animal-card expanded';row.innerHTML=`<div class="calendar-animal-card-summary" onclick="this.closest('.calendar-animal-card').classList.toggle('expanded')"><span class="calendar-animal-card-icon" data-animal-icon>🐾</span><div class="calendar-animal-card-main"><strong class="calendar-animal-title"></strong><small data-animal-summary-line>Tocca per completare i dati</small><span class="calendar-animal-tag" data-animal-tag hidden></span></div><button class="calendar-appt-action" data-remove-animal type="button" onclick="event.stopPropagation();this.closest('.calendar-animal-card').remove();calendarSerialize()">×</button><span class="calendar-animal-card-chevron">›</span></div><div class="calendar-animal-card-body"><span class="lookup calendar-species-lookup"><input data-key="species" aria-label="Specie animale" placeholder="Specie (scrivi per cercare)" autocomplete="off" data-species-input value="${calendarHtml(data.species||'')}"><div class="lookup-results hidden"></div></span><input inputmode="decimal" placeholder="Peso kg" data-key="weight" value="${data.weight||''}"><select data-key="cremation_type" aria-label="Tipo di cremazione"><option value="">Tipo di cremazione</option><option ${data.cremation_type==='Singola'?'selected':''}>Singola</option><option ${data.cremation_type==='Collettiva'?'selected':''}>Collettiva</option><option ${data.cremation_type==='Da decidere'?'selected':''}>Da decidere</option></select><input placeholder="Nome facoltativo" data-key="name" value="${data.name||''}"></div>`;}else{row.className=`calendar-repeat-row calendar-estimate-row-v2 ${kind==='estimate'?'calendar-estimate-row':''}`;if(data.preset==='Altro')row.innerHTML=`<span class="calendar-estimate-preset">Altro</span><input class="calendar-other-description" placeholder="Descrizione" data-key="description" value="${data.description||''}"><input type="hidden" data-key="preset" value="Altro"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}">`;else if(data.preset==='Urna')row.innerHTML=`<span class="calendar-estimate-preset">Urna</span><span class="lookup" style="position:relative;display:inline-block"><input class="calendar-other-description" autocomplete="off" placeholder="Cerca urna o scrivi liberamente" data-key="description" value="${data.description||'Urna'}"><div class="lookup-results hidden"></div></span><input type="hidden" data-key="preset" value="Urna"><input type="hidden" data-key="urn_catalog_id" value="${data.urn_catalog_id||''}"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}">`;else if(data.preset)row.innerHTML=`<span class="calendar-estimate-preset">${data.preset}</span><input type="hidden" data-key="description" value="${data.preset}"><input type="hidden" data-key="preset" value="${data.preset}"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}">`;else row.innerHTML=`<input class="full-mobile" placeholder="Descrizione" data-key="description" value="${data.description||''}"><input inputmode="decimal" placeholder="Importo €" data-key="amount" value="${data.amount||''}"><button class="btn ghost" type="button" onclick="this.parentElement.remove();calendarSerialize()">×</button>`;}list.append(row);if(kind==='animal')row.querySelectorAll('[data-species-input]').forEach(ppmSetupSpeciesInput);if(kind==='estimate'&&data.preset==='Urna')setupCalendarUrnRowSearch(row);row.querySelectorAll('input,select').forEach(input=>input.addEventListener('input',()=>{input.form.dataset.dirty='1';calendarSerialize();}));calendarSerialize();}
 function setupCalendarUrnRowSearch(row){
   const input=row.querySelector('[data-key="description"]');
   const panel=row.querySelector('.lookup-results');
@@ -9431,7 +9534,34 @@ CREMATION_STATUS_LABELS = {
     "pianificato": ("PIANIFICATO", "cremation-status-planned"),
     "in_attesa": ("IN ATTESA", "cremation-status-waiting"),
     "completato": ("COMPLETATO", "cremation-status-done"),
+    # Richiesta esplicita dell'utente (29/12/2026): un ciclo si puo' mettere
+    # "in corso" prima di terminarlo. Non e' uno stato salvato a parte (il
+    # vincolo della colonna status non lo ammette e cambiarlo vorrebbe dire
+    # ricostruire la tabella): e' un ciclo in_attesa con actual_start
+    # valorizzato, vedi cremation_cycle_running().
+    "in_corso": ("IN CORSO", "cremation-status-running"),
 }
+
+
+def dog_microchip_missing_field(d):
+    """Richiesta esplicita dell'utente (29/12/2026): creando una pratica, se
+    la specie e' "Cane" il microchip deve avere almeno un carattere. Vale
+    anche per il secondo animale. Restituisce il nome del campo mancante
+    (o "" se va tutto bene). Solo alla creazione: le pratiche esistenti si
+    possono modificare anche senza microchip."""
+    for species_key,chip_key in (("species","microchip"),("animal2_species","animal2_microchip")):
+        if str(d.get(species_key) or "").strip().lower()=="cane" and not str(d.get(chip_key) or "").strip():
+            return chip_key
+    return ""
+
+
+def cremation_cycle_running(cycle):
+    """True se il ciclo e' stato avviato ("IN CORSO"): stato salvato
+    in_attesa e ora di avvio effettiva (actual_start) presente."""
+    try:
+        return cycle["status"] == "in_attesa" and bool(cycle["actual_start"])
+    except (KeyError, IndexError):
+        return False
 
 
 def future_pickup_singola_rows(c, today_iso):
@@ -11503,6 +11633,8 @@ class App(BaseHTTPRequestHandler):
         if match: return self.cremation_assign_to_cycle(user, int(match.group(1)))
         match = re.fullmatch(r"/programma-cremazioni/cicli/(\d+)/prenota", path)
         if match: return self.cremation_reserve_to_cycle(user, int(match.group(1)))
+        match = re.fullmatch(r"/programma-cremazioni/cicli/(\d+)/avvia", path)
+        if match: return self.cremation_start_cycle(user, int(match.group(1)))
         match = re.fullmatch(r"/programma-cremazioni/cicli/(\d+)/termina", path)
         if match: return self.cremation_complete_cycle(user, int(match.group(1)))
         match = re.fullmatch(r"/programma-cremazioni/cicli/(\d+)/annulla-completamento", path)
@@ -15871,6 +16003,8 @@ class App(BaseHTTPRequestHandler):
             status=cycle["status"]
             animals_html=''.join((reserved_cycle_animal_row_html(row) if isinstance(row,dict) else animal_row_html(row,removable=True,cycle_id=cycle["id"])) for row in animals) or '<p class="cremation-dash" style="padding:10px 0">Nessun animale assegnato.</p>'
             status_label,status_cls=CREMATION_STATUS_LABELS.get(status,(status.upper(),""))
+            running=cremation_cycle_running(cycle)
+            if running:status_label,status_cls=CREMATION_STATUS_LABELS["in_corso"]
             names_html=''.join((reserved_cycle_animal_preview_line(row) if isinstance(row,dict) else cycle_animal_preview_line(row)) for row in animals) or '<div class="cremation-week-animal-line cremation-dash">Nessun animale</div>'
             remaining_html=""
             if len(animals)==1:
@@ -15919,13 +16053,25 @@ class App(BaseHTTPRequestHandler):
                         remaining=max(0,round((end_dt-now_dt).total_seconds()/60))
                         remaining_html=f'<div class="cremation-remaining">{lucide("clock")}<span>Rimangono {remaining} min</span></div>'
                     except ValueError:pass
+                    if running:
+                        # Ciclo IN CORSO: "Fissa riconsegna" disponibile gia' adesso
+                        # (richiesta esplicita dell'utente), solo per animali con pratica
+                        # e senza una riconsegna gia' fissata (quella ha il tasto verde).
+                        for animal_row in animals:
+                            animal_id=dict(animal_row).get("id")  # le prenotazioni non hanno id
+                            if not animal_id or delivery_event_by_practice.get(animal_id):continue
+                            delivery_label=f' {esc(animal_row["animal_name"])}' if len(animals)>1 and animal_row["animal_name"] else ""
+                            cycle_return_to=quote(self.path+('&' if '?' in self.path else '?')+f'open_cycle={cycle["id"]}',safe="")
+                            actions.append(f'<a class="cremation-action-btn cremation-action-planned" href="/calendario/nuovo?linked_practice_id={animal_id}&return_to={cycle_return_to}">{lucide("truck")}<span>Fissa riconsegna{delivery_label}</span></a>')
+                    else:
+                        actions.append(f'<button type="button" class="cremation-action-btn cremation-action-planned" onclick="cremationStartCycle({cycle["id"]})">{lucide("play")}<span>Avvia ciclo</span></button>')
                     actions.append(f'<button type="button" class="cremation-action-btn cremation-action-active" onclick="cremationCompleteCycle({cycle["id"]})">{lucide("check-circle")}<span>Termina ciclo</span></button>')
                 actions.append(f'<button type="button" class="cremation-action-btn cremation-action-delete" onclick="cremationDeleteCycle({cycle["id"]})">{lucide("x")}<span>Elimina ciclo</span></button>')
             action_html=''.join(actions)
             dropzone_attr=f'data-cycle-dropzone="{cycle["id"]}"' if status!="completato" and len(animals)<2 else ""
             cycle_items.append(f'''<div class="cremation-timeline-item drag-item" data-drag-key="{cycle['id']}">
-              <div class="cremation-timeline-rail"><span class="cremation-timeline-time">{esc(cycle["planned_start"])}</span><span class="cremation-timeline-dot {dot_cls_map.get(status,"")}"></span><span class="cremation-timeline-time cremation-timeline-time-end">{esc(cycle["planned_end"])}</span></div>
-              <div class="cremation-cycle-card cremation-cycle-{status}" {dropzone_attr} data-cycle-card data-cycle-id="{cycle['id']}" onclick="cremationToggleCycleCard(this)">
+              <div class="cremation-timeline-rail"><span class="cremation-timeline-time">{esc(cycle["planned_start"])}</span><span class="cremation-timeline-dot {"cremation-dot-active" if running else dot_cls_map.get(status,"")}"></span><span class="cremation-timeline-time cremation-timeline-time-end">{esc(cycle["planned_end"])}</span></div>
+              <div class="cremation-cycle-card cremation-cycle-{status}{" cremation-cycle-running" if running else ""}" {dropzone_attr} data-cycle-card data-cycle-id="{cycle['id']}" onclick="cremationToggleCycleCard(this)">
                 <div class="cremation-cycle-head">
                   <span class="drag-handle" aria-label="Trascina per riordinare il ciclo">::</span>
                   <span class="cremation-cycle-number {status_cls}">CICLO {idx+1}</span>
@@ -16500,6 +16646,8 @@ class App(BaseHTTPRequestHandler):
                 status=cycle["status"]
                 cycle_position[cycle["id"]]=(idx+1,day_date)
                 status_label,status_cls=CREMATION_STATUS_LABELS.get(status,(status.upper(),""))
+                running=cremation_cycle_running(cycle)
+                if running:status_label,status_cls=CREMATION_STATUS_LABELS["in_corso"]
                 lines_html=''.join((reserved_cycle_animal_preview_line(row) if isinstance(row,dict) else week_animal_line(row)) for row in animals) or '<div class="cremation-week-animal-line cremation-dash">Nessun animale</div>'
                 animals_html=''.join((reserved_cycle_animal_row_html(row) if isinstance(row,dict) else animal_row_html(row,removable=True,cycle_id=cycle["id"])) for row in animals) or '<p class="cremation-dash" style="padding:10px 0">Nessun animale assegnato.</p>'
                 remaining_html=""
@@ -16544,13 +16692,25 @@ class App(BaseHTTPRequestHandler):
                             remaining=max(0,round((end_dt-now_dt).total_seconds()/60))
                             remaining_html=f'<div class="cremation-remaining">{lucide("clock")}<span>Rimangono {remaining} min</span></div>'
                         except ValueError:pass
+                        if running:
+                            # Ciclo IN CORSO: "Fissa riconsegna" disponibile gia' adesso
+                            # (richiesta esplicita dell'utente), solo per animali con pratica
+                            # e senza una riconsegna gia' fissata (quella ha il tasto verde).
+                            for animal_row in animals:
+                                animal_id=dict(animal_row).get("id")  # le prenotazioni non hanno id
+                                if not animal_id or delivery_event_by_practice.get(animal_id):continue
+                                delivery_label=f' {esc(animal_row["animal_name"])}' if len(animals)>1 and animal_row["animal_name"] else ""
+                                cycle_return_to=quote(self.path+('&' if '?' in self.path else '?')+f'open_cycle={cycle["id"]}',safe="")
+                                actions.append(f'<a class="cremation-action-btn cremation-action-planned" href="/calendario/nuovo?linked_practice_id={animal_id}&return_to={cycle_return_to}">{lucide("truck")}<span>Fissa riconsegna{delivery_label}</span></a>')
+                        else:
+                            actions.append(f'<button type="button" class="cremation-action-btn cremation-action-planned" onclick="cremationStartCycle({cycle["id"]})">{lucide("play")}<span>Avvia ciclo</span></button>')
                         actions.append(f'<button type="button" class="cremation-action-btn cremation-action-active" onclick="cremationCompleteCycle({cycle["id"]})">{lucide("check-circle")}<span>Termina ciclo</span></button>')
                     actions.append(f'<button type="button" class="cremation-action-btn cremation-action-delete" onclick="cremationDeleteCycle({cycle["id"]})">{lucide("x")}<span>Elimina ciclo</span></button>')
                 action_html=''.join(actions)
                 dropzone_attr=f'data-cycle-dropzone="{cycle["id"]}"' if status!="completato" and len(animals)<2 else ""
                 row_items.append(f'''<div class="cremation-timeline-item cremation-week-cycle-item drag-item" data-drag-key="{cycle['id']}">
-                  <div class="cremation-timeline-rail"><span class="cremation-timeline-time">{esc(cycle["planned_start"])}</span><span class="cremation-timeline-dot {dot_cls_map.get(status,"")}"></span><span class="cremation-timeline-time cremation-timeline-time-end">{esc(cycle["planned_end"])}</span></div>
-                  <div class="cremation-week-cycle-card cremation-cycle-{status}" {dropzone_attr} data-cycle-card data-cycle-id="{cycle['id']}" onclick="cremationToggleCycleCard(this)">
+                  <div class="cremation-timeline-rail"><span class="cremation-timeline-time">{esc(cycle["planned_start"])}</span><span class="cremation-timeline-dot {"cremation-dot-active" if running else dot_cls_map.get(status,"")}"></span><span class="cremation-timeline-time cremation-timeline-time-end">{esc(cycle["planned_end"])}</span></div>
+                  <div class="cremation-week-cycle-card cremation-cycle-{status}{" cremation-cycle-running" if running else ""}" {dropzone_attr} data-cycle-card data-cycle-id="{cycle['id']}" onclick="cremationToggleCycleCard(this)">
                     <div class="cremation-week-cycle-head">
                       <span class="drag-handle" aria-label="Trascina per riordinare il ciclo">::</span>
                       <div class="cremation-week-cycle-main">
@@ -16559,7 +16719,7 @@ class App(BaseHTTPRequestHandler):
                         <div class="cremation-week-cycle-animals">{lines_html}</div>
                       </div>
                       <span class="cremation-status-badge {status_cls}">{esc(status_label)}</span>
-                      <span class="cremation-week-status-icon {status_cls}" aria-hidden="true">{lucide(status_icon_map.get(status,"clock"))}</span>
+                      <span class="cremation-week-status-icon {status_cls}" aria-hidden="true">{lucide("play" if running else status_icon_map.get(status,"clock"))}</span>
                     </div>
                     <div class="cremation-cycle-body" data-cycle-body onclick="event.stopPropagation()">
                       <div class="cremation-cycle-body-inner">
@@ -16890,6 +17050,21 @@ class App(BaseHTTPRequestHandler):
                 cremation_notify_cycle_waiting(c,user["id"],cycle_id,cycle["cycle_date"],cycle["planned_start"],cycle["planned_end"])
         return self.send_json({"ok":True})
 
+    def cremation_start_cycle(self,user,cycle_id):
+        """Mette il ciclo IN CORSO (richiesta esplicita dell'utente): resta
+        in_attesa nel database e riceve l'ora di avvio effettiva
+        (actual_start). Le pratiche collegate non cambiano stato."""
+        stamp=now()
+        with db() as c:
+            cycle=c.execute("SELECT id,status,actual_start FROM cremation_cycles WHERE id=?",(cycle_id,)).fetchone()
+            if not cycle:return self.send_json({"ok":False,"error":"Ciclo non trovato"},404)
+            if cycle["status"]!="in_attesa":
+                return self.send_json({"ok":False,"error":"Si puo' avviare solo un ciclo in attesa con almeno un animale."},409)
+            if cycle["actual_start"]:
+                return self.send_json({"ok":False,"error":"Il ciclo è già in corso."},409)
+            c.execute("UPDATE cremation_cycles SET actual_start=?,updated_at=? WHERE id=?",(stamp,stamp,cycle_id))
+        return self.send_json({"ok":True})
+
     def cremation_complete_cycle(self,user,cycle_id):
         stamp=now()
         with db() as c:
@@ -17062,7 +17237,7 @@ class App(BaseHTTPRequestHandler):
             if cycle and cycle["status"]=="in_attesa":
                 remaining=c.execute("SELECT COUNT(*) n FROM practices WHERE cremation_cycle_id=? AND (deleted_at IS NULL OR deleted_at='')",(cycle_id,)).fetchone()["n"]
                 if remaining==0:
-                    c.execute("UPDATE cremation_cycles SET status='pianificato',updated_at=? WHERE id=?",(stamp,cycle_id))
+                    c.execute("UPDATE cremation_cycles SET status='pianificato',actual_start=NULL,updated_at=? WHERE id=?",(stamp,cycle_id))
         return self.send_json({"ok":True})
 
     def api_cremation_swap_candidates(self,user):
@@ -17080,7 +17255,7 @@ class App(BaseHTTPRequestHandler):
             monday=cycle_date-timedelta(days=cycle_date.weekday())
             week_dates=[(monday+timedelta(days=i)).isoformat() for i in range(7)]
             marks=','.join('?' for _ in week_dates)
-            week_cycles=c.execute(f"SELECT id,cycle_date,status,planned_start,planned_end FROM cremation_cycles WHERE cycle_date IN ({marks})",tuple(week_dates)).fetchall()
+            week_cycles=c.execute(f"SELECT id,cycle_date,status,actual_start,planned_start,planned_end FROM cremation_cycles WHERE cycle_date IN ({marks})",tuple(week_dates)).fetchall()
             cycles_by_id={row["id"]:row for row in week_cycles}
             candidates=[]
             if cycles_by_id:
@@ -17094,7 +17269,7 @@ class App(BaseHTTPRequestHandler):
                     if row["cremation_cycle_id"]==practice["cremation_cycle_id"]:continue
                     cyc=cycles_by_id.get(row["cremation_cycle_id"])
                     if not cyc:continue
-                    status_label,_=CREMATION_STATUS_LABELS.get(cyc["status"],(cyc["status"].upper(),""))
+                    status_label,_=CREMATION_STATUS_LABELS.get("in_corso" if cremation_cycle_running(cyc) else cyc["status"],(cyc["status"].upper(),""))
                     avatar_emoji,_=species_avatar(row["species"] if "species" in row.keys() else "")
                     owner=" ".join(x for x in (row["owner_first_name"],row["owner_last_name"]) if x).strip() or row["owner_company"] or ""
                     weight=(row["estimated_weight"] or "").strip()
@@ -20439,7 +20614,7 @@ class App(BaseHTTPRequestHandler):
         <section class="section"><h2>SPEDITORE</h2><div class="fields"><input type="hidden" name="client_id" value="{val('client_id')}"><div class="field full lookup"><label>Cerca cliente in anagrafica</label><input id="clientSearch" autocomplete="off" placeholder="Scrivi nome, telefono, email, codice fiscale, città..."><div id="clientResults" class="lookup-results hidden"></div><div id="clientSelected" class="selected-box hidden"><span id="clientSelectedText"></span><button class="btn ghost" type="button" id="clearClientSelection">Cancella selezione</button></div><small class="sub">Se scegli un cliente, i campi vengono compilati automaticamente. Se li modifichi, l'anagrafica non viene aggiornata senza conferma.</small></div><div class="field full lookup"><label>Usa veterinario come speditore</label><input id="ownerVetSearch" autocomplete="off" placeholder="Scrivi per cercare il veterinario"><div id="ownerVetResults" class="lookup-results hidden"></div><select name="owner_veterinarian_id" class="hidden" aria-hidden="true" tabindex="-1">{owner_vet_options}</select><small class="sub">Compila automaticamente i dati dello speditore. Sul DDT, nel Luogo di origine, verra scritto solo il nome breve del veterinario.</small></div><div class="field full lookup {'hidden' if raw('request_origin')!='Collaboratore' else ''}" id="collaboratorSearchBox"><label>Cerca collaboratore in anagrafica</label><input id="collaboratorSearch" autocomplete="off" placeholder="Scrivi per cercare il collaboratore"><div id="collaboratorResults" class="lookup-results hidden"></div><input type="hidden" name="collaborator_id" value="{val('collaborator_id')}"><input type="hidden" name="collaborator_name" value="{val('collaborator_name')}"><small class="sub">Compila automaticamente nome, indirizzo, P.IVA/codice fiscale e codice SDI dall'anagrafica collaboratori.</small></div><div class="field"><label>Nome *</label><input name="owner_first_name" value="{val('owner_first_name')}" required></div><div class="field"><label>Cognome *</label><input name="owner_last_name" value="{val('owner_last_name')}" required></div><div class="field"><label>Ragione sociale</label><input name="owner_company" value="{val('owner_company')}"></div><div class="field"><label>Telefono *</label><input type="tel" inputmode="numeric" name="owner_phone" value="{val('owner_phone')}" required></div><div class="field"><label>Secondo telefono</label><input type="tel" inputmode="numeric" name="owner_phone_2" value="{val('owner_phone_2')}"></div><div class="field"><label>Note telefono</label><input name="owner_phone_note" value="{val('owner_phone_note')}" placeholder="Testo libero"></div><div class="field"><label>Email</label><input type="email" name="owner_email" value="{val('owner_email')}"></div><div class="field"><label>Codice fiscale *</label><input name="owner_tax_code" value="{val('owner_tax_code')}" required></div><div class="field"><label>Partita IVA</label><input name="owner_vat" value="{val('owner_vat')}"></div><div class="field"><label>Codice SDI</label><input name="owner_sdi" value="{val('owner_sdi')}"></div><div class="field full"><label>Indirizzo *</label><input name="owner_street" value="{val('owner_street') or val('owner_address')}" required></div><div class="field"><label>Comune *</label><input name="owner_city" value="{val('owner_city')}" required></div><div class="field"><label>Provincia *</label><input name="owner_province" value="{val('owner_province')}" maxlength="2" placeholder="Si compila dal comune" required></div><div class="field"><label>CAP *</label><input name="owner_zip" value="{val('owner_zip')}" inputmode="numeric" required></div><div class="field full"><label>Note cliente</label><textarea name="owner_notes" placeholder="Note anagrafiche utili">{val('owner_notes')}</textarea></div></div></section>
         <section class="section"><h2>DESTINATARIO E LUOGO DI DESTINAZIONE</h2><p class="sub">Compilati automaticamente in base alla sede selezionata: Livorno oppure Empoli.</p></section>
         <section class="section"><h2>LUOGO DI ORIGINE</h2><div class="fields"><div class="field" id="originProvenanceBox"><label>Provenienza</label><select name="provenance"><option value="">Seleziona zona</option>{''.join(f'<option value="{code}" {"selected" if raw("provenance")==code else ""}>{code} · {label}</option>' for code,label in (("L","Livorno"),("E","Empoli"),("V","Viareggio"),("F","Firenze"),("P","Pisa")))}</select></div><div class="field" id="originDeliveryZoneBox"><label>Zona riconsegna</label><select name="delivery_zone" onchange="this.dataset.touched='1'"{' data-touched="1"' if raw("delivery_zone") and raw("delivery_zone")!=raw("provenance") else ''}><option value="">Seleziona zona</option>{''.join(f'<option value="{code}" {"selected" if (raw("delivery_zone") or raw("provenance"))==code else ""}>{label if code==DELIVERY_ZONE_UNDECIDED else code+" · "+label}</option>' for code,label in DELIVERY_ZONE_OPTIONS)}</select></div><div class="field" id="originModeBox"><label>Luogo di origine</label><select name="origin_mode"><option {selected('origin_mode','IDEM SPED','IDEM SPED')}>IDEM SPED</option><option {selected('origin_mode','Veterinario','IDEM SPED')}>Veterinario</option><option {selected('origin_mode','Testo libero','IDEM SPED')}>Testo libero</option></select></div><div class="field lookup" id="originVetSearchBox"><label>Cerca veterinario o scrivi testo libero</label><input id="originVetSearch" autocomplete="off" placeholder="Nome o iniziali del veterinario"><div id="originVetResults" class="lookup-results hidden"></div><select name="origin_veterinarian_id" class="hidden" aria-hidden="true" tabindex="-1">{origin_vet_options}</select><small class="sub">Seleziona un risultato oppure continua a scrivere liberamente.</small></div><div class="field {'hidden' if raw('request_origin')!='Collaboratore' else ''}" id="originFirstNameBox"><label>Nome</label><input name="origin_first_name" value="{val('origin_first_name')}"></div><div class="field {'hidden' if raw('request_origin')!='Collaboratore' else ''}" id="originLastNameBox"><label>Cognome</label><input name="origin_last_name" value="{val('origin_last_name')}"></div><div class="field full" id="originTextBox"><label>{'Indirizzo' if raw('request_origin')=='Collaboratore' else 'Testo libero / indirizzo diverso'}</label><input name="origin_text" value="{val('origin_text') or (val('pickup_address') if raw('pickup_address_mode')=='Altro indirizzo' else '')}" placeholder="Nome breve veterinario o indirizzo diverso"></div></div></section>
-        <section class="section"><h2>Animale</h2><div class="fields"><div class="field"><label>Specie *</label><input name="species" value="{val('species')}" required></div><div class="field"><label>Nome</label><input name="animal_name" value="{val('animal_name')}"></div><div class="field"><label>Peso</label><input name="estimated_weight" value="{val('estimated_weight')}"></div><div class="field"><label>Anni</label><input name="age_years" value="{val('age_years')}"></div><div class="field"><label>Mesi</label><input name="age_months" value="{val('age_months')}"></div><div class="field"><label>Microchip</label><input name="microchip" value="{val('microchip')}"></div><div class="field full"><label>Razza</label><input name="breed" value="{val('breed')}"></div></div><button class="btn ghost" type="button" id="showSecondAnimal" style="margin-top:12px;{'display:none' if raw('animal2_name') else ''}">+ Aggiungi altro animale</button><div id="secondAnimalBox" style="display:{'block' if raw('animal2_name') else 'none'};margin-top:14px"><h2>Secondo animale</h2><div class="fields"><div class="field"><label>Nome</label><input name="animal2_name" value="{val('animal2_name')}"></div><div class="field"><label>Specie</label><input name="animal2_species" value="{val('animal2_species')}"></div><div class="field"><label>Peso stimato (kg)</label><input name="animal2_weight" value="{val('animal2_weight')}"></div><div class="field"><label>Microchip</label><input name="animal2_microchip" value="{val('animal2_microchip')}"></div><div class="field full"><label>Razza</label><input name="animal2_breed" value="{val('animal2_breed')}"></div></div></div></section>
+        <section class="section"><h2>Animale</h2><div class="fields"><div class="field lookup"><label>Specie *</label><input name="species" value="{val('species')}" required autocomplete="off" data-species-input placeholder="Scrivi per cercare (es. Gatto)"><div class="lookup-results hidden"></div></div><div class="field"><label>Nome</label><input name="animal_name" value="{val('animal_name')}"></div><div class="field"><label>Peso</label><input name="estimated_weight" value="{val('estimated_weight')}"></div><div class="field"><label>Anni</label><input name="age_years" value="{val('age_years')}"></div><div class="field"><label>Mesi</label><input name="age_months" value="{val('age_months')}"></div><div class="field"><label>Microchip<span data-microchip-mark hidden> *</span></label><input name="microchip" value="{val('microchip')}" data-microchip-species="species"></div><div class="field full"><label>Razza</label><input name="breed" value="{val('breed')}"></div></div><button class="btn ghost" type="button" id="showSecondAnimal" style="margin-top:12px;{'display:none' if raw('animal2_name') else ''}">+ Aggiungi altro animale</button><div id="secondAnimalBox" style="display:{'block' if raw('animal2_name') else 'none'};margin-top:14px"><h2>Secondo animale</h2><div class="fields"><div class="field"><label>Nome</label><input name="animal2_name" value="{val('animal2_name')}"></div><div class="field lookup"><label>Specie</label><input name="animal2_species" value="{val('animal2_species')}" autocomplete="off" data-species-input placeholder="Scrivi per cercare (es. Gatto)"><div class="lookup-results hidden"></div></div><div class="field"><label>Peso stimato (kg)</label><input name="animal2_weight" value="{val('animal2_weight')}"></div><div class="field"><label>Microchip<span data-microchip-mark hidden> *</span></label><input name="animal2_microchip" value="{val('animal2_microchip')}" data-microchip-species="animal2_species"></div><div class="field full"><label>Razza</label><input name="animal2_breed" value="{val('animal2_breed')}"></div></div></div></section>
         <section class="section"><h2>AMBULATORIO VETERINARIO</h2><div class="fields"><div class="field full lookup"><label>VETERINARIO</label><input id="vetSearch" autocomplete="off" placeholder="Scrivi per cercare il veterinario"><div id="vetResults" class="lookup-results hidden"></div><select name="veterinarian_id">{vet_options}</select><input type="hidden" name="clinic_name" value="{val('clinic_name')}"><button class="btn ghost" type="button" id="clearVetSelection" style="margin-top:8px">Cancella veterinario</button></div><div class="field"><label>MEDICO VETERINARIO</label><input name="veterinarian_name" value="{val('veterinarian_name')}"></div><div class="field"><label><input type="checkbox" name="voucher_requested" value="Si" {voucher_checked}> BUONO</label><small class="sub">Spunta per assegnare un buono al veterinario selezionato.</small></div></div></section>
         <section class="section"><h2>TRASPORTATORE</h2><div class="fields"><div class="field"><label>Dati trasportatore</label><select name="transporter_mode"><option {selected('transporter_mode','IDEM SPED','IDEM SPED')}>IDEM SPED</option><option {selected('transporter_mode','DATI PET PARADISE','IDEM SPED')}>DATI PET PARADISE</option></select></div><div class="field"><label>Mezzo di trasporto</label><select name="transport_method" id="transport_method_quick"><option value="">Seleziona mezzo</option><option {selected('transport_method','Fiat Fiorino')}>Fiat Fiorino</option><option {selected('transport_method','Renault Captur')}>Renault Captur</option><option {selected('transport_method','Dr PK8')}>Dr PK8</option><option {selected('transport_method','Mezzo proprio')}>Mezzo proprio</option></select></div><div class="field"><label>Targa automezzo</label><input name="vehicle_plate" value="{val('vehicle_plate')}" placeholder="Compilata automaticamente, modificabile"></div><div class="field"><label>Temperatura</label><select name="temperature_mode"><option {selected('temperature_mode','Ambiente','Ambiente')}>Ambiente</option><option {selected('temperature_mode','Refrigerato','Ambiente')}>Refrigerato</option><option {selected('temperature_mode','Congelato','Ambiente')}>Congelato</option></select></div><div class="field"><label>Numero colli</label><input name="package_count" value="{val('package_count') or '1'}"></div><div class="field"><label>ID contenitore</label><select name="container_id"><option value="">Seleziona ID contenitore</option><option {selected('container_id','03/2021')}>03/2021</option><option {selected('container_id','04/2021')}>04/2021</option></select></div><div class="field"><label>Numero lotto</label><input name="lot_number" value="{val('lot_number') or '/'}"></div><div class="field"><label>Metodo trattamento</label><input name="treatment_method" value="{val('treatment_method') or '/'}"></div></div></section>
         <section class="section"><h2>Preventivo</h2><div class="fields"><div class="field"><label>Cremazione €</label><input name="price_cremation" value="{val('price_cremation')}" data-preventivo-sum="1" placeholder="Numero o testo libero"></div><div class="field"><label>Ritiro €</label><input name="price_pickup" value="{val('price_pickup')}" data-preventivo-sum="1" placeholder="Numero o testo libero"></div><div class="field"><label><input type="checkbox" name="send_catalog" value="Si" {catalog_checked} style="width:auto"> INVIARE CATALOGO</label></div><div class="field"><label>Riconsegna €</label><input name="price_delivery" value="{val('price_delivery')}" data-preventivo-sum="1" placeholder="Numero o testo libero"></div><div class="field"><label><input type="checkbox" name="delivery_at_clinic" value="Si" {delivery_clinic_checked} style="width:auto"> IN AMBULATORIO</label></div><div class="field"><label><input type="checkbox" name="delivery_at_home" value="Si" {delivery_home_checked} style="width:auto"> A CASA</label></div><div class="field full"><label>Urne</label><div class="practice-repeat-list" data-practice-list="urna"></div><input type="hidden" name="urna_items_json"><button class="btn ghost" type="button" onclick="practiceAddRow('urna')">+ Aggiungi urna</button></div><div class="field full"><label>Calco</label><div class="practice-repeat-list" data-practice-list="calco"></div><input type="hidden" name="calco_items_json"><button class="btn ghost" type="button" onclick="practiceAddRow('calco')">+ Aggiungi calco</button></div><div class="field full"><label>Accessori</label><div class="practice-repeat-list" data-practice-list="accessorio"></div><input type="hidden" name="accessorio_items_json"><button class="btn ghost" type="button" onclick="practiceAddRow('accessorio')">+ Aggiungi accessorio</button></div><div class="field"><label>Serale €</label><input name="price_evening" value="{val('price_evening')}" data-preventivo-sum="1" placeholder="Numero o testo libero"></div><div class="field"><label>Notturno €</label><input name="price_night" value="{val('price_night')}" data-preventivo-sum="1" placeholder="Numero o testo libero"></div><div class="field"><label>Festivo €</label><input name="price_holiday" value="{val('price_holiday')}" data-preventivo-sum="1" placeholder="Numero o testo libero"></div><div class="field"><label>Totale servizio €</label><input name="total_service" value="{val('total_service')}"></div><input type="hidden" name="total_service_manual" value="{'Si' if raw('total_service_manual')=='Si' else ''}"><div class="field"><label>Acconto €</label><input name="deposit" value="{val('deposit')}" placeholder="Numero o testo libero"></div><div class="field"><label>Rimanenza €</label><input name="remaining_balance" value="{val('remaining_balance')}" readonly></div><div class="field full"><label>TOTALE D</label><textarea name="total_text" placeholder="Testo libero per note sul totale">{val('total_text')}</textarea></div><div class="field"><label>Acconto D €</label><input name="deposit_final" value="{val('deposit_final')}" placeholder="Numero o testo libero"></div><div class="field"><label>Rimanenza D €</label><input name="remaining_final" value="{val('remaining_final')}" readonly></div><div class="field"><label><input type="checkbox" name="send_estremi" value="Si" {estremi_checked} style="width:auto"> INVIARE ESTREMI</label></div><div class="field"><label><input type="checkbox" name="use_voucher" value="Si" {use_voucher_checked} style="width:auto"> USA BUONO</label><div id="useVoucherBox" class="selected-box hidden"><span id="useVoucherStatus">Seleziona il veterinario e spunta USA BUONO.</span><select name="used_voucher_id" data-current="{val('used_voucher_id')}" class="hidden"><option value="">Seleziona buono</option></select></div></div></div></section>
@@ -20521,7 +20696,7 @@ class App(BaseHTTPRequestHandler):
         # deve poter scattare piu' avanti su un caricamento successivo.
         error_html+='<script>try{sessionStorage.removeItem("ppm_practice_created")}catch(error){}</script>' if error else ''
         error_target=f'<input type="hidden" id="formErrorField" value="{esc(error_field)}"><input type="hidden" id="formErrorMessage" value="{esc(error)}">' if (error and error_field) else ''
-        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Nuova pratica</h1><div class="sub">Inserisci subito i dati disponibili; potrai completarli in seguito.</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}" onclick="return practiceDraftCancel(event)">Annulla</a><button class="btn ppm-press-btn" form="practiceForm" onclick="ppmBtnPress(this)">Crea pratica</button></div></div>{error_html}<form method="post" id="practiceForm" onsubmit="return ppmPracticeCreateSubmit(this)">{hidden}{error_target}<div class="grid form-grid">{self.fields_html(prefill,user)}</div><div class="actions" style="margin-top:18px"><button class="btn ppm-press-btn" onclick="ppmBtnPress(this)">Crea pratica</button><a class="btn ghost" href="{esc(back_url)}">Annulla</a></div></form></main>'''
+        body=f'''<main class="wrap"><div class="titlebar"><div><h1>Nuova pratica</h1><div class="sub">Inserisci subito i dati disponibili; potrai completarli in seguito.</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}" onclick="return practiceDraftCancel(event)">Annulla</a><button class="btn ppm-press-btn" form="practiceForm" onclick="ppmBtnPress(this)">Crea pratica</button></div></div>{error_html}<form method="post" id="practiceForm" data-dog-microchip-required="1" onsubmit="return ppmPracticeCreateSubmit(this)">{hidden}{error_target}<div class="grid form-grid">{self.fields_html(prefill,user)}</div><div class="actions" style="margin-top:18px"><button class="btn ppm-press-btn" onclick="ppmBtnPress(this)">Crea pratica</button><a class="btn ghost" href="{esc(back_url)}">Annulla</a></div></form></main>'''
         self.send_html(layout("Nuova pratica",body,user))
 
     def normalized_fields(self,f,items_total=0.0,has_frame_urn=False,has_urn_item=False):
@@ -22126,6 +22301,8 @@ class App(BaseHTTPRequestHandler):
         if user["role"]!="admin": d["operator_name"]=user["display_name"].upper()
         error=self.validation_error(d)
         if error: return self.new_page(user,draft=payment_draft(),error=error,error_field=self.validation_error_field(d))
+        microchip_field=dog_microchip_missing_field(d)
+        if microchip_field: return self.new_page(user,draft=payment_draft(),error="Microchip obbligatorio: la specie è Cane.",error_field=microchip_field)
         macro_plan,macro_error,macro_error_field=self.resolve_payment_macro_plan(f,d)
         if macro_error: return self.new_page(user,draft=payment_draft(),error=macro_error,error_field=macro_error_field)
         initial=f.get("status","Ritirato")
