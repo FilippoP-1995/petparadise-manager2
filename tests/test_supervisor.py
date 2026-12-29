@@ -8,7 +8,7 @@ import app
 import balance_service
 
 
-class SupervisorTests(unittest.TestCase):
+class SupervisorBase(unittest.TestCase):
     """Profilo Supervisore (richiesta esplicita dell'utente, 29/12/2026):
     permessi da amministratore e, in piu', vede le pratiche D cancellate dagli
     altri profili (ovunque con etichetta e in una pagina dedicata)."""
@@ -57,6 +57,9 @@ class SupervisorTests(unittest.TestCase):
         self.handler.archive(user)
         return self.html[-1]
 
+
+
+class SupervisorTests(SupervisorBase):
     def test_supervisor_user_and_admin_permissions(self):
         self.assertIsNotNone(self.sup)
         self.assertEqual(self.sup["role"], "supervisore")
@@ -161,3 +164,41 @@ class SupervisorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PracticeVoucherQuickAddTests(SupervisorBase):
+    """Buono aggiunto subito dalla pratica (richiesta esplicita dell'utente,
+    30/12/2026): solo la data di maturazione, anche senza buoni maturati."""
+
+    def test_add_voucher_from_practice_and_microchip_only_for_dogs(self):
+        with app.db() as c:
+            vet_id = c.execute("INSERT INTO veterinarians(short_name,clinic_name,active,created_at,updated_at) VALUES(?,?,?,?,?)",
+                               ("VET", "Clinica Prova", 1, app.now(), app.now())).lastrowid
+        self.handler.form = lambda: {"created_at": "2026-12-01"}
+        self.handler.api_add_practice_voucher(self.operator, vet_id)
+        body, status = self.json[-1]
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        with app.db() as c:
+            row = c.execute("SELECT * FROM veterinarian_vouchers WHERE id=?", (body["id"],)).fetchone()
+        self.assertEqual((row["veterinarian_id"], row["status"], row["created_at"], row["practice_id"]),
+                         (vet_id, "Maturato", "2026-12-01T00:00:00", None))
+        # compare subito tra i buoni maturati del veterinario
+        self.handler.api_veterinarian_vouchers(self.operator, vet_id)
+        self.assertEqual([r["id"] for r in self.json[-1][0]["results"]], [body["id"]])
+        # data mancante o veterinario inesistente
+        self.handler.form = lambda: {"created_at": ""}
+        self.handler.api_add_practice_voucher(self.operator, vet_id)
+        self.assertEqual(self.json[-1][1], 400)
+        self.handler.form = lambda: {"created_at": "2026-12-01"}
+        self.handler.api_add_practice_voucher(self.operator, 99999)
+        self.assertEqual(self.json[-1][1], 404)
+        # riquadro nel form e funzione JS
+        html = self.handler.fields_html()
+        self.assertIn('id="useVoucherAdd"', html)
+        self.assertIn('id="useVoucherAddDate"', html)
+        self.assertIn("async function ppmAddVoucherFromPractice()", app.APP_JS)
+        # microchip: obbligatorio solo per il cane
+        for species in ("Gatto", "Cavia Peruviana", "Coniglio", "Furetto", ""):
+            self.assertEqual(app.dog_microchip_missing_field({"species": species, "microchip": ""}), "")
+        self.assertEqual(app.dog_microchip_missing_field({"species": " cane ", "microchip": ""}), "microchip")
