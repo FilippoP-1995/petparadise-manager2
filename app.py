@@ -22506,7 +22506,8 @@ class App(BaseHTTPRequestHandler):
             practice_item_rows=c.execute("SELECT category,subtype,urn_catalog_id,label,price FROM practice_items WHERE practice_id=? ORDER BY category,sort_order",(pid,)).fetchall()
         if not p:return self.send_error(404)
         trashed_banner=""
-        if p["deleted_at"]:
+        supervisor_view=bool(p["deleted_at"]) and is_supervisor(user)
+        if supervisor_view:
             with db() as label_conn:label=deleted_practice_label(label_conn,p)
             original=p["original_practice_number"] or p["practice_number"]
             trashed_banner=f'<div class="flash error">{label} Pratica {esc(original)} nel Cestino: sola lettura. Per modificarla ripristinala dal <a href="/cestino"><b>Cestino</b></a>.</div>'
@@ -22645,7 +22646,7 @@ class App(BaseHTTPRequestHandler):
             single_discharge_section=self.practice_single_discharge_section(c,p)
         body=f"""{created_animation}
         <main class="wrap">
-          <div class="titlebar"><div><h1>{esc(p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← Torna alla pagina precedente</a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
+          <div class="titlebar"><div><h1>{esc((p['original_practice_number'] if p['deleted_at'] and p['original_practice_number'] else '') or p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← Torna alla pagina precedente</a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
           {trashed_banner}{'' if p['data_complete'] else '<div class="flash warning">Questa pratica contiene ancora dati da completare.</div>'}
           <section class="grid practice-layout">
             <div class="grid">
@@ -22674,7 +22675,7 @@ class App(BaseHTTPRequestHandler):
             with db() as c:
                 who=c.execute("SELECT display_name FROM users WHERE id=?",(p["deleted_by"],)).fetchone() if p["deleted_by"] else None
             by=f' da {esc(who["display_name"])}' if who else ''
-            banner=f'''<div class="practice-trashed-alert" role="alert"><div class="pa-ico">🗑️</div><div class="pa-body"><b>QUESTA PRATICA È NEL CESTINO</b><span>Eliminata{by} il {esc(date_it(str(p["deleted_at"])[:10]))} alle {esc(str(p["deleted_at"])[11:16])}. Non compare in Dashboard, Archivio e liste finché non viene ripristinata.</span></div><form method="post" action="/pratiche/{pid}/ripristina" onsubmit="return confirm('Ripristinare questa pratica?')"><button class="pa-btn" type="submit">Ripristina</button></form></div>'''
+            banner=f'''<div class="practice-trashed-alert" role="alert"><div class="pa-ico">🗑️</div><div class="pa-body"><b>QUESTA PRATICA È NEL CESTINO</b><span>Eliminata{by} il {esc(date_it(str(p["deleted_at"])[:10]))} alle {esc(str(p["deleted_at"])[11:16])}. {'Tu la vedi ancora perché è una pratica D (sola lettura).' if supervisor_view else 'Non compare in Dashboard, Archivio e liste finché non viene ripristinata.'}</span></div><form method="post" action="/pratiche/{pid}/ripristina" onsubmit="return confirm('Ripristinare questa pratica?')"><button class="pa-btn" type="submit">Ripristina</button></form></div>'''
             body=body.replace('<main class="wrap">','<main class="wrap">'+banner,1)
         self.send_html(layout(p["practice_number"],body,user))
 

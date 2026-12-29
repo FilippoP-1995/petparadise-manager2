@@ -991,7 +991,7 @@ console.log(JSON.stringify(out));
         self.handler.dashboard(self.admin)
         self.assertNotIn("+ Nuova pratica", pages["current"])
         self.assertNotIn("+ Nuovo evento", pages["current"])
-        self.assertIn(f"{self.admin['display_name']} <span", pages["current"])
+        self.assertNotIn(f"{self.admin['display_name']} <span", pages["current"])  # admin: saluto senza nome
 
     def test_delivery_card_recomputes_amount_live_when_totale_d_added_after_event_creation(self):
         # bug reale segnalato dall'utente: l'importo salvato sull'evento e'
