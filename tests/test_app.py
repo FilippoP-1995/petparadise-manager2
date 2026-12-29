@@ -2034,6 +2034,22 @@ class PetParadiseTests(unittest.TestCase):
         self.assertIn("function cremationStartCycle(id)", app.APP_JS)
         self.assertIn("'/programma-cremazioni/cicli/'+id+'/avvia'", app.APP_JS)
 
+    def test_dashboard_greeting_has_no_name_for_admin_only(self):
+        rendered = []
+        self.handler.send_html = lambda content, *a: rendered.append(content)
+        self.handler.path = "/"
+        with app.db() as conn:
+            admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
+            operator = conn.execute("SELECT * FROM users WHERE username='serena'").fetchone()
+        self.handler.dashboard(admin)
+        head = rendered[-1][rendered[-1].index('<section class="welcome">'):]
+        head = head[:head.index('</h1>')]
+        self.assertRegex(head, r'<h1>(Buongiorno|Buon pomeriggio|Buonasera) <span')
+        self.assertNotIn("Amministratore", head)
+        self.handler.dashboard(operator)
+        head = rendered[-1][rendered[-1].index('<section class="welcome">'):]
+        self.assertRegex(head[:head.index('</h1>')], r'<h1>(Buongiorno|Buon pomeriggio|Buonasera), Serena <span')
+
     def test_collaborator_practice_gets_separate_col_numbering_and_billing_status(self):
         with app.db() as conn:
             admin = conn.execute("SELECT * FROM users WHERE username='admin'").fetchone()
@@ -15126,7 +15142,7 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.path = "/"
         self.handler.dashboard(admin)
         admin_page = rendered[-1]
-        self.assertIn(f"{admin['display_name']} <span", admin_page)
+        self.assertNotIn(f"{admin['display_name']} <span", admin_page)  # amministratore: solo il saluto, senza nome
         self.assertNotIn(", Pet Paradise <span", admin_page)
         self.assertNotIn(">+ Nuova pratica<", admin_page)
         self.assertNotIn(">+ Nuovo evento<", admin_page)

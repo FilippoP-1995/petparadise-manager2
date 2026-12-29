@@ -240,3 +240,5 @@
 - `seed_dev_data.py`: i cani finti ricevono un microchip finto fisso. Stato V2: da riportare.
 
 **Aggiornamento (2026-12-29) — Programma Cremazioni: la sigla accanto agli animali indica la zona riconsegna**: richiesta esplicita dell'utente. La sigla colorata (L, E, P...) accanto agli animali (cicli, animali in attesa, finestra "Aggiungi animale", scambio, viste giorno e settimana) ora mostra `delivery_zone` invece di `provenance` (`practice_zone_code`); se la zona non e' salvata si usa la provenienza, che e' anche il valore predefinito della zona. L'etichetta "Provenienza" nel dettaglio dell'animale diventa "Zona riconsegna". Nessuna modifica ai dati. Stato V2: da riportare.
+
+**Aggiornamento (2026-12-29) — Dashboard: saluto senza nome per l'amministratore**: richiesta esplicita dell'utente. Per gli utenti con ruolo `admin` il titolo della dashboard mostra solo il saluto ("Buongiorno", "Buon pomeriggio", "Buonasera"), senza il nome; gli altri profili continuano a vedere "Buongiorno, Nome". Stato V2: da riportare.

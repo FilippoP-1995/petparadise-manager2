@@ -11940,6 +11940,9 @@ class App(BaseHTTPRequestHandler):
         payment_pages_html=''.join(payment_page_html(p) for p in ("oggi","settimana","mese"))
         persistence_script='''<script>(function(){const allowed=['oggi','settimana','mese'];const url=new URL(location.href);let changed=false;['pratiche_periodo','pagamenti_periodo'].forEach(key=>{const saved=localStorage.getItem('ppm_'+key);if(!url.searchParams.has(key)&&allowed.includes(saved)&&saved!=='oggi'){url.searchParams.set(key,saved);changed=true;}});if(changed){location.replace(url);return;}document.querySelectorAll('[data-dashboard-period]').forEach(link=>link.addEventListener('click',()=>localStorage.setItem('ppm_'+link.dataset.dashboardPeriod,link.dataset.periodValue)));})();</script>'''
         hour=rome_now().hour;greeting="Buongiorno" if hour<13 else "Buon pomeriggio" if hour<18 else "Buonasera"
+        # Richiesta esplicita dell'utente (29/12/2026): per il profilo
+        # amministratore solo il saluto ("Buongiorno"), senza il nome.
+        greeting_text=esc(greeting) if user["role"]=="admin" else f"{esc(greeting)}, {esc(user['display_name'])}"
         # --- Sezione ANALYTICS (nuova): grafico incassi ultimi 7 giorni +
         # donut pratiche per stato. Il donut riusa 1:1 counts_by_period (le
         # stesse cifre gia' mostrate dalle card sopra), il grafico incassi
@@ -12204,7 +12207,7 @@ class App(BaseHTTPRequestHandler):
     </form>
   </div>
 </div>'''
-        body=f'''<main class="wrap dashboard-wrap"><section class="welcome"><div><h1>{greeting}, {esc(user['display_name'])} <span aria-hidden="true">👋</span></h1><p>Panoramica operativa del periodo selezionato</p></div></section>{reminders_html}{sections_html}{persistence_script}</main>'''
+        body=f'''<main class="wrap dashboard-wrap"><section class="welcome"><div><h1>{greeting_text} <span aria-hidden="true">👋</span></h1><p>Panoramica operativa del periodo selezionato</p></div></section>{reminders_html}{sections_html}{persistence_script}</main>'''
         self.send_html(layout("Dashboard",body,user))
 
     def balances_page(self,user,error="",expense_draft=None):
