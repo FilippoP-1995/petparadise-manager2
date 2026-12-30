@@ -1912,7 +1912,8 @@ class PetParadiseTests(unittest.TestCase):
         redirects = []; self.handler.redirect = lambda path: redirects.append(path)
         rendered = []; self.handler.send_html = lambda content, *args: rendered.append(content)
         self.handler.path = "/pratiche/nuova"
-        base = {"operator_name": "ALESSIO", "service_type": "Cremazione singola", "request_origin": "Privato", "destination_branch": "Livorno", "tag_da_richiamare": "Si"}
+        # Collettiva: gli altri campi obbligatori non servono, il microchip del cane si'.
+        base = {"operator_name": "ALESSIO", "service_type": "Cremazione collettiva", "request_origin": "Privato", "destination_branch": "Livorno"}
         # Cane senza microchip: la pratica NON viene creata
         self.handler.form = lambda: {**base, "species": "Cane", "microchip": "  "}
         self.handler.create_practice(admin)
@@ -1931,6 +1932,11 @@ class PetParadiseTests(unittest.TestCase):
         self.handler.create_practice(admin)
         self.assertEqual(len(redirects), 2)
         dog_pid = int(redirects[-1].split("/pratiche/")[1])
+        # Con DA RICHIAMARE il microchip non serve, come gli altri obbligatori
+        # (richiesta esplicita dell'utente, 31/12/2026).
+        self.handler.form = lambda: {**base, "service_type": "Cremazione singola", "tag_da_richiamare": "Si", "species": "Cane"}
+        self.handler.create_practice(admin)
+        self.assertEqual(len(redirects), 3)
         self.assertEqual(app.dog_microchip_missing_field({"species": "Cane", "microchip": ""}), "microchip")
         self.assertEqual(app.dog_microchip_missing_field({"species": "Cavia Peruviana", "microchip": ""}), "")
         # il form di nuova pratica attiva la regola nel browser, quello di modifica no
