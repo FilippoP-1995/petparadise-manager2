@@ -206,3 +206,8 @@ class PracticeVoucherQuickAddTests(SupervisorBase):
         for species in ("Gatto", "Cavia Peruviana", "Coniglio", "Furetto", ""):
             self.assertEqual(app.dog_microchip_missing_field({"species": species, "microchip": ""}), "")
         self.assertEqual(app.dog_microchip_missing_field({"species": " cane ", "microchip": ""}), "microchip")
+        # con DA RICHIAMARE spuntato non serve, come per gli altri obbligatori
+        self.assertEqual(app.dog_microchip_missing_field({"species": "Cane", "microchip": "", "tag_da_richiamare": "Si"}), "")
+        self.assertEqual(app.dog_microchip_missing_field({"species": "Gatto", "animal2_species": "Cane", "animal2_microchip": "",
+                                                          "tag_da_richiamare": "Si"}), "")
+        self.assertIn("callBack.addEventListener('change',update)", app.APP_JS)

@@ -4737,8 +4737,11 @@ function ppmSetupDogMicrochipRule(){
   const form=document.querySelector('#practiceForm[data-dog-microchip-required="1"]');
   if(!form)return;
   const pairs=[...form.querySelectorAll('[data-microchip-species]')].map(chip=>({chip,species:form.querySelector(`[name="${chip.dataset.microchipSpecies}"]`),mark:chip.parentElement.querySelector('[data-microchip-mark]')})).filter(p=>p.species);
-  function update(){pairs.forEach(p=>{const dog=ppmSpeciesNorm(p.species.value)==='cane';p.chip.required=dog;if(p.mark)p.mark.hidden=!dog;});}
+  // Come gli altri campi obbligatori: con DA RICHIAMARE spuntato non serve.
+  const callBack=form.querySelector('input[name="tag_da_richiamare"]')||document.querySelector('input[name="tag_da_richiamare"]');
+  function update(){const exempt=!!(callBack&&callBack.checked);pairs.forEach(p=>{const dog=ppmSpeciesNorm(p.species.value)==='cane'&&!exempt;p.chip.required=dog;if(p.mark)p.mark.hidden=!dog;});}
   pairs.forEach(p=>{p.species.addEventListener('input',update);p.species.addEventListener('change',update);});
+  if(callBack)callBack.addEventListener('change',update);
   // prima della validazione del browser (anche dopo il ripristino di una bozza)
   form.addEventListener('click',function(e){if(e.target.closest('button,[type="submit"]'))update();},true);
   document.addEventListener('click',function(e){const b=e.target.closest('button[form="practiceForm"]');if(b)update();},true);
@@ -9649,7 +9652,11 @@ def dog_microchip_missing_field(d):
     la specie e' "Cane" il microchip deve avere almeno un carattere. Vale
     anche per il secondo animale. Restituisce il nome del campo mancante
     (o "" se va tutto bene). Solo alla creazione: le pratiche esistenti si
-    possono modificare anche senza microchip."""
+    possono modificare anche senza microchip. Come gli altri campi
+    obbligatori, con "DA RICHIAMARE" spuntato non serve (richiesta
+    esplicita dell'utente, 31/12/2026)."""
+    if str(d.get("tag_da_richiamare") or "").strip()=="Si":
+        return ""
     for species_key,chip_key in (("species","microchip"),("animal2_species","animal2_microchip")):
         if str(d.get(species_key) or "").strip().lower()=="cane" and not str(d.get(chip_key) or "").strip():
             return chip_key
