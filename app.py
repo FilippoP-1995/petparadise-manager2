@@ -2904,7 +2904,6 @@ button.calendar-tap-card:active,a.calendar-tap-card:active{transform:scale(.985)
 .section.practice-summary{padding:10px 12px 12px}.section.practice-summary>h2{margin:0 0 6px;font-size:17px}
 .practice-summary .kvs{gap:7px}.practice-summary .kv{padding:8px 12px;line-height:1.3}.practice-summary .kv>small{display:block;margin-bottom:3px}
 .practice-summary .kv-paid{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}.practice-summary .kv-paid>small{margin-bottom:0}
-.practice-summary .inline-statuses{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);min-width:0}.practice-summary .inline-statuses .inline-state-select{min-width:0;width:100%}.practice-summary .inline-statuses select.inline-state-select{padding-right:26px;font-size:15px}
 .practice-summary .phone-action-btn{width:32px;height:32px;min-height:32px}.practice-summary .phone-action-btn svg{width:16px;height:16px}
 }
 .voucher-quick-add{margin-top:10px;width:100%}.voucher-quick-add-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:center}.voucher-quick-add-row input{flex:1 1 160px;min-width:0}
