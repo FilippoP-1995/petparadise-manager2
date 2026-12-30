@@ -160,6 +160,10 @@ class SupervisorTests(SupervisorBase):
         page = self.html[-1]
         summary = page[page.index("<h2>Riepilogo</h2>"):]
         self.assertIn("<small>Operatore</small><b>ALESSIO</b>", summary)
+        # in fondo alla prima sezione, dopo Veterinario (richiesta dell'utente, 31/12/2026)
+        first_section = summary[:summary.index("<h2>Note</h2>")]
+        self.assertGreater(first_section.index("<small>Operatore</small>"), first_section.index("<small>Veterinario</small>"))
+        self.assertEqual(first_section.rindex('<div class="kv">'), first_section.index('<div class="kv"><small>Operatore</small>'))
 
 
 if __name__ == "__main__":

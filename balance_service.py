@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Final
+from typing import Final, Sequence
 
 
 BALANCE_CATEGORIES: Final = ("W", "D", "Collaboratori")
@@ -1667,6 +1667,75 @@ def _balance_table_exists(connection: sqlite3.Connection, table_name: str) -> bo
     )
 
 
+def split_payment_amounts(
+    connection: sqlite3.Connection,
+    practice_ids: Sequence[int] | None = None,
+) -> dict[int, tuple[int, int]]:
+    """Pratiche con "pagamento diviso" chiuso: acconto su un circuito e saldo
+    (non extra) sull'altro, con incassi reali su entrambi (richiesta esplicita
+    dell'utente, 30/12/2026: acconto 100 W + saldo 320 D su una pratica da
+    490 W). Il saldo chiude la pratica: niente "da riscuotere" calcolato sul
+    prezzo di un solo circuito. Restituisce {practice_id: (W in centesimi,
+    D in centesimi)}, somme reali dal ledger senza le righe stornate."""
+    candidates=split_payment_practice_ids(connection, practice_ids)
+    if not candidates:
+        return {}
+    marks=",".join("?" for _ in candidates)
+    sums: dict[int, dict[str, int]] = {}
+    for row in connection.execute(
+        f"""
+        SELECT b.practice_id, b.category, COALESCE(SUM(b.amount_cents),0) AS cents
+        FROM balance_movements b
+        WHERE b.practice_id IN ({marks}) AND b.category IN ('W','D')
+          AND b.ledger_section='Entrata' AND b.amount_cents>0
+          AND NOT EXISTS(SELECT 1 FROM balance_movements r
+                         WHERE r.related_movement_id=b.id AND r.movement_type='Storno')
+        GROUP BY b.practice_id, b.category
+        """,
+        candidates,
+    ).fetchall():
+        sums.setdefault(int(row[0]), {})[str(row[1])]=int(row[2] or 0)
+    result: dict[int, tuple[int, int]] = {}
+    for practice_id in candidates:
+        by_channel=sums.get(practice_id, {})
+        w_cents=by_channel.get("W", 0)
+        d_cents=by_channel.get("D", 0)
+        if w_cents>0 and d_cents>0:
+            result[practice_id]=(w_cents, d_cents)
+    return result
+
+
+def split_payment_practice_ids(
+    connection: sqlite3.Connection,
+    practice_ids: Sequence[int] | None = None,
+) -> list[int]:
+    """Pratiche con acconto su un circuito e saldo (non extra) sull'altro,
+    secondo i movimenti di dettaglio della finestra Pagamento."""
+    if not _balance_table_exists(connection, "payment_movements"):
+        return []
+    ids_clause=""
+    arguments: list[int] = []
+    if practice_ids is not None:
+        ids=[int(value) for value in practice_ids]
+        if not ids:
+            return []
+        ids_clause=f" AND s.practice_id IN ({','.join('?' for _ in ids)})"
+        arguments=ids
+    return [
+        int(row[0]) for row in connection.execute(
+            f"""
+            SELECT DISTINCT s.practice_id
+            FROM payment_movements s
+            JOIN payment_movements a ON a.practice_id=s.practice_id
+            WHERE s.payment_type LIKE 'saldo%' AND COALESCE(s.is_extra,0)=0 AND s.amount>0
+              AND a.payment_type LIKE 'acconto%' AND COALESCE(a.is_extra,0)=0 AND a.amount>0
+              AND a.payment_channel<>s.payment_channel{ids_clause}
+            """,
+            arguments,
+        ).fetchall()
+    ]
+
+
 def get_outstanding_balances(
     connection: sqlite3.Connection,
     *,
@@ -1787,8 +1856,12 @@ def get_outstanding_balances(
             )
             for row in legacy_rows
         }
+    split_closed=split_payment_amounts(connection,[int(row["id"]) for row in rows])
     result=[]
     for row in rows:
+        if int(row["id"]) in split_closed:
+            # Pagamento diviso chiuso dal saldo: niente da riscuotere.
+            continue
         row_category=_outstanding_category(row)
         if filters.category and row_category!=filters.category:
             continue

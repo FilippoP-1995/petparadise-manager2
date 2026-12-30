@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from balance_service import (
+    split_payment_practice_ids,
     TECHNICAL_REVERSAL_SOURCES,
     correct_movement_amount,
     create_reversal,
@@ -249,7 +250,13 @@ def repair_duplicate_balance_movements(
     duplicate_groups,duplicate_ambiguous=_duplicate_plan(rows)
     simulated=_rows_after_duplicate_plan(rows,duplicate_groups)
     ambiguous_ids={int(item["practice_id"]) for item in duplicate_ambiguous}
-    amount_corrections,amount_ambiguous=_amount_plan(simulated,ambiguous_ids)
+    # Pagamento diviso (acconto su un circuito, saldo sull'altro, es. 100 W +
+    # 320 D su una pratica da 490 W): il saldo NON e' "totale meno acconto"
+    # e non va mai riscritto sul circuito della pratica (richiesta esplicita
+    # dell'utente, 30/12/2026: prima ogni riavvio trasformava il saldo 320 D
+    # in 390 W nei Bilanci).
+    split_ids=set(split_payment_practice_ids(connection))
+    amount_corrections,amount_ambiguous=_amount_plan(simulated,ambiguous_ids|split_ids)
     created_reversals=[]
     created_replacements=[]
     if apply:
@@ -281,7 +288,7 @@ def repair_duplicate_balance_movements(
                 created_reversals.append(reversal.id)
         # Re-read after duplicate reversals so amount reconciliation uses the net ledger.
         rows=_active_economic_rows(connection)
-        amount_corrections,amount_ambiguous=_amount_plan(rows,set())
+        amount_corrections,amount_ambiguous=_amount_plan(rows,split_ids)
         for correction in amount_corrections:
             key=(
                 f"amount-repair:v{PROCEDURE_VERSION}:{correction['practice_id']}:"

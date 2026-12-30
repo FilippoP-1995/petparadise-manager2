@@ -219,3 +219,104 @@ class PaymentCircuitSwitchTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitPaymentClosedTests(PaymentCircuitSwitchTests):
+    """Richiesta esplicita dell'utente (30/12/2026, pratica CR-000393 di
+    Banjo): totale 490 W, acconto 100 W, poi saldo 320 su D. Il saldo chiude
+    la pratica: niente da riscuotere, riepilogo "€ 100,00 W + € 320,00 D"."""
+
+    def banjo(self, number="CR-000393"):
+        pid = self.w_practice(number)
+        with app.db() as conn:
+            conn.execute("UPDATE practices SET price_cremation='490',total_service='490',remaining_balance='490' WHERE id=?", (pid,))
+        return pid
+
+    def outstanding(self):
+        from balance_service import get_outstanding_balances, normalize_filters
+        with app.db() as conn:
+            return [(o.practice_number, o.remaining_cents) for o in get_outstanding_balances(
+                conn, filters=normalize_filters(date_from="2026-01-01", date_to="2026-12-31"))]
+
+    def assert_split_closed(self, pid):
+        practice = self.row(pid)
+        self.assertEqual(practice["payment_status"], "Pagato")
+        self.assertEqual(self.outstanding(), [])
+        rendered = []
+        self.handler.send_html = lambda html, *a: rendered.append(html)
+        self.handler.path = f"/pratiche/{pid}"
+        self.handler.practice(self.admin, pid)
+        page = rendered[-1]
+        self.assertIn('<small>Totale pagato</small><b>€ 100,00 W + € 320,00 D</b>', page)
+        self.assertIn("Già pagato € 100,00 · chiuso con il saldo su D", page)
+        self.assertNotIn("Rimanenza € 390,00", page)
+        rows = self.handler.practice_rows([practice], show_financials=True)
+        self.assertIn("€ 100,00 W + € 320,00 D", rows)
+
+    def test_acconto_w_then_saldo_d_closes_the_practice(self):
+        pid = self.banjo()
+        self.assertEqual(self.pay(pid, "acconto", "100", "W")[1], 200)
+        self.assertEqual(self.outstanding(), [("CR-000393", 39000)])
+        self.assertEqual(self.pay(pid, "saldo", "320", "D")[1], 200)
+        self.assert_split_closed(pid)
+        self.assertFalse(self.row(pid)["total_text"])
+        self.assertEqual(self.balance(pid), [("W", 10000), ("D", 32000)])
+
+    def test_saldo_w_corrected_onto_d_closes_the_practice(self):
+        pid = self.banjo()
+        self.pay(pid, "acconto", "100", "W")
+        self.pay(pid, "saldo", "390", "W", token="prima")
+        self.assertEqual(self.pay(pid, "saldo", "320", "D", token="dopo")[1], 200)
+        self.assert_split_closed(pid)
+
+    def test_same_circuit_or_open_split_keeps_the_remaining(self):
+        # acconto W + saldo W: nessun pagamento diviso
+        pid = self.banjo("CR-SAME")
+        self.pay(pid, "acconto", "100", "W")
+        self.pay(pid, "saldo", "390", "W")
+        with app.db() as conn:
+            self.assertEqual(app.split_payment_amounts(conn), {})
+        # acconto W + pagamento extra su D (non un saldo): resta da riscuotere
+        pid2 = self.banjo("CR-EXTRA")
+        self.pay(pid2, "acconto", "100", "W")
+        self.handler.form = lambda: {"extra_data": "2026-10-27", "extra_totale": "50", "extra_circuito": "D",
+                                     "extra_modalita": "Contanti", "balance_idempotency_key": "extra"}
+        self.handler.save_payment_extra(self.admin, pid2)
+        with app.db() as conn:
+            self.assertNotIn(pid2, app.split_payment_amounts(conn))
+        self.assertIn("CR-EXTRA", [number for number, _ in self.outstanding()])
+
+    def alive_ledger(self, pid):
+        with app.db() as conn:
+            return [(r["category"], r["amount_cents"]) for r in conn.execute(
+                """SELECT category,amount_cents FROM balance_movements b WHERE practice_id=? AND amount_cents>0
+                   AND NOT EXISTS(SELECT 1 FROM balance_movements r WHERE r.related_movement_id=b.id AND r.movement_type='Storno')
+                   ORDER BY id""", (pid,))]
+
+    def test_restart_repair_never_rewrites_a_split_saldo(self):
+        pid = self.banjo()
+        self.pay(pid, "acconto", "100", "W")
+        self.pay(pid, "saldo", "320", "D")
+        app.init_db()  # riavvio: bonifica automatica dei Bilanci
+        app.init_db()
+        self.assertEqual(self.alive_ledger(pid), [("W", 10000), ("D", 32000)])
+        self.assert_split_closed(pid)
+
+    def test_split_ruined_by_old_repair_is_fixed_by_saving_the_saldo_again(self):
+        import balance_repair
+        pid = self.banjo()
+        self.pay(pid, "acconto", "100", "W")
+        self.pay(pid, "saldo", "320", "D")
+        # vecchio comportamento: la bonifica all'avvio trasformava 320 D in 390 W
+        original = balance_repair.split_payment_practice_ids
+        balance_repair.split_payment_practice_ids = lambda connection, ids=None: []
+        try:
+            app.init_db()
+        finally:
+            balance_repair.split_payment_practice_ids = original
+        self.assertEqual(self.alive_ledger(pid), [("W", 10000), ("W", 39000)])
+        # rimedio: riaprire la finestra Pagamento e salvare di nuovo il saldo 320 D
+        self.assertEqual(self.pay(pid, "saldo", "320", "D", token="rimedio")[1], 200)
+        app.init_db()
+        self.assertEqual(sorted(self.alive_ledger(pid)), [("D", 32000), ("W", 10000)])
+        self.assert_split_closed(pid)

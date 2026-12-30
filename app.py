@@ -35,6 +35,7 @@ from balance_service import (
     create_manual_income as create_balance_income,
     create_movement as create_balance_movement,
     ensure_balance_schema,
+    split_payment_amounts,
     find_active_receipt_movement as find_active_balance_receipt,
     euros_to_cents,
     get_balance_collaborators,
@@ -10684,6 +10685,13 @@ def payment_status_needs_date(old_status, new_status, economic_at):
     return False
 
 
+def split_paid_text(amounts):
+    """"€ 100,00 W + € 320,00 D" per un pagamento diviso (vedi
+    balance_service.split_payment_amounts)."""
+    w_cents,d_cents=amounts
+    return f"{money_it(w_cents/100)} W + {money_it(d_cents/100)} D"
+
+
 def payment_amount_with_channel(practice, amount):
     return f"{money_it(amount)} {payment_channel(practice)}"
 
@@ -19379,9 +19387,19 @@ class App(BaseHTTPRequestHandler):
         # totale W resta solo come riferimento, senza "Rimanenza" da pagare,
         # finche' sul circuito W non c'e' alcun pagamento.
         w_reference_only=practice_has_total_d and paid_w<=0.005
+        # Pagamento diviso chiuso (acconto su un circuito, saldo sull'altro):
+        # il circuito dell'acconto non ha piu' rimanenza, il saldo sull'altro
+        # circuito ha chiuso la pratica (richiesta esplicita dell'utente,
+        # 30/12/2026).
+        with db() as split_conn:split_closed=split_payment_amounts(split_conn,[r["id"]]).get(r["id"])
+        split_saldo_channel=(saldo_movement["payment_channel"] if split_closed and saldo_movement else "")
         circuit_w_html=(f'''<div class="kv"><small>Circuito W · solo riferimento</small><b>Totale {money_it(due_w)}</b><br><small>Non da pagare: la pratica è sul circuito D</small></div>''' if w_reference_only
+                        else f'''<div class="kv"><small>Circuito W</small><b>Totale {money_it(due_w)}</b><br><small>Già pagato {money_it(paid_w)} · chiuso con il saldo su D</small></div>''' if split_saldo_channel=="D"
                         else f'''<div class="kv"><small>Circuito W</small><b>Totale {money_it(due_w)}</b><br><small>Già pagato {money_it(paid_w)} · Rimanenza {money_it(remaining_w)}</small></div>''')
-        circuit_summary_html=f'''<div class="kvs" style="grid-template-columns:repeat(2,1fr);margin-bottom:14px">{circuit_w_html}<div class="kv"><small>Circuito D</small><b>Totale {money_it(due_d)}</b><br><small>Già pagato {money_it(paid_d)} · Rimanenza {money_it(remaining_d)}</small></div></div>{extras_note_w}{extras_note_d}'''
+        circuit_d_status=(f"Già pagato {money_it(paid_d)} · chiuso con il saldo su W" if split_saldo_channel=="W"
+                          else f"Già pagato {money_it(paid_d)}" if split_saldo_channel=="D" and due_d<=0.005
+                          else f"Già pagato {money_it(paid_d)} · Rimanenza {money_it(remaining_d)}")
+        circuit_summary_html=f'''<div class="kvs" style="grid-template-columns:repeat(2,1fr);margin-bottom:14px">{circuit_w_html}<div class="kv"><small>Circuito D</small><b>Totale {money_it(due_d) if due_d>0.005 or not split_closed else "-"}</b><br><small>{circuit_d_status}</small></div></div>{extras_note_w}{extras_note_d}'''
         extra_html=self.payment_extra_section_html(r["id"],extra_payments,return_to)
         return f'''<div class="inline-statuses" onclick="event.stopPropagation()">
         <form method="post" action="/pratiche/{r['id']}/stato-rapido" onsubmit="return savePracticeState(this,event)"><input type="hidden" name="return_to" value="{return_to}"><select class="inline-state-select practice-status {status_cls}" name="status" aria-label="Stato pratica" data-saved-value="{esc(r['status'])}" onchange="savePracticeState(this.form)">{state_options}</select><span class="inline-save-note" aria-live="polite"></span></form>
@@ -19413,6 +19431,9 @@ class App(BaseHTTPRequestHandler):
             with db() as c:
                 for irow in c.execute(f"SELECT practice_id,label,price FROM practice_items WHERE practice_id IN ({marks}) AND category='urna' ORDER BY practice_id,sort_order",tuple(practice_ids)):
                     urn_items_by_practice.setdefault(irow["practice_id"],[]).append(irow)
+        split_paid_by_practice={}
+        if practice_ids:
+            with db() as c:split_paid_by_practice=split_payment_amounts(c,practice_ids)
         collaborator_ids={int(row["collaborator_id"]) for row in rows if "collaborator_id" in row.keys() and row["collaborator_id"]}
         collaborator_codes={}
         if collaborator_ids:
@@ -19465,6 +19486,7 @@ class App(BaseHTTPRequestHandler):
             channel=payment_channel(r)
             paid_total=received_amount(r)
             paid_cell=payment_amount_with_channel(r,paid_total) if paid_total>0 else f"€ 0,00 {channel}"
+            if r["id"] in split_paid_by_practice:paid_cell=split_paid_text(split_paid_by_practice[r["id"]])
             financial_cells=''
             if show_financials:
                 total_d=(r["total_text"] or "").strip() if "total_text" in r.keys() else ""
@@ -22624,6 +22646,15 @@ class App(BaseHTTPRequestHandler):
         animal2_block = f'<div class="kv"><small>Secondo animale</small>{esc(p["animal2_name"])}<br>{esc(p["animal2_species"])} {esc(p["animal2_weight"])} kg</div>' if "animal2_name" in p.keys() and p["animal2_name"] else ""
         total_w=calculated_service_total(p);total_d_raw=(p["total_text"] or "").strip();total_d=money_value(total_d_raw)
         practice_total=effective_total(p);paid_total=received_amount(p);due_total=outstanding_amount(p);deposit_total=channel_deposit(p)
+        # Pagamento diviso (acconto su un circuito, saldo sull'altro): il
+        # riepilogo mostra i due incassi, es. "€ 100,00 W + € 320,00 D"
+        # (richiesta esplicita dell'utente, 30/12/2026).
+        with db() as split_conn:split_amounts=split_payment_amounts(split_conn,[pid]).get(pid)
+        if split_amounts:
+            split_paid_kv=f'<div class="kv"><small>Totale pagato</small><b>{split_paid_text(split_amounts)}</b></div>'
+        else:
+            split_paid_kv=f'<div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div>'
+
         remaining_total=channel_remaining(p)
         estimate_fields=(("price_cremation","Cremazione"),("price_pickup","Ritiro"),("price_delivery","Riconsegna"),("price_evening","Serale"),("price_night","Notturno"),("price_holiday","Festivo"))
         estimate_rows=[]
@@ -22651,7 +22682,7 @@ class App(BaseHTTPRequestHandler):
         else:
             item_estimate_rows=[f'<div class="kv"><small>Urna</small><span class="sub">Nessuna urna o voce inserita</span>{catalog_controls}</div>']
         estimate_rows[2:2]=item_estimate_rows
-        economic_block=f'''<div class="section"><h2>Dati economici</h2><div class="economic-estimate"><h3>Voci del preventivo</h3><div class="kvs">{''.join(estimate_rows)}</div></div><div class="kvs"><div class="kv"><small>Totale pratica</small><b>{money_it(practice_total)}</b></div><div class="kv"><small>Totale W</small><b>{money_it(total_w)}</b></div><div class="kv"><small>Totale D</small><b>{money_it(total_d) if total_d_raw else "-"}</b></div><div class="kv"><small>Totale pagato {payment_channel(p)}</small><b>{money_it(paid_total)}</b></div><div class="kv"><small>Da pagare {payment_channel(p)}</small><b>{money_it(due_total)}</b></div><div class="kv"><small>Acconto {payment_channel(p)}</small><b>{money_it(deposit_total)}</b></div><div class="kv"><small>{"Saldo/Rimanenza W" if payment_channel(p)=="W" else f"Rimanenza {payment_channel(p)}"}</small><b>{money_it(remaining_total)}</b></div><div class="kv"><small>Stato pagamento</small><b>{esc(payment_value)}</b></div><div class="kv"><small>Metodo</small>{method_control}</div>{invoice_box}</div></div>'''
+        economic_block=f'''<div class="section"><h2>Dati economici</h2><div class="economic-estimate"><h3>Voci del preventivo</h3><div class="kvs">{''.join(estimate_rows)}</div></div><div class="kvs"><div class="kv"><small>Totale pratica</small><b>{money_it(practice_total)}</b></div><div class="kv"><small>Totale W</small><b>{money_it(total_w)}</b></div><div class="kv"><small>Totale D</small><b>{money_it(total_d) if total_d_raw else "-"}</b></div><div class="kv"><small>Totale pagato{"" if split_amounts else " "+payment_channel(p)}</small><b>{split_paid_text(split_amounts) if split_amounts else money_it(paid_total)}</b></div><div class="kv"><small>Da pagare {payment_channel(p)}</small><b>{money_it(due_total)}</b></div><div class="kv"><small>Acconto {payment_channel(p)}</small><b>{money_it(deposit_total)}</b></div><div class="kv"><small>{"Saldo/Rimanenza W" if payment_channel(p)=="W" else f"Rimanenza {payment_channel(p)}"}</small><b>{money_it(remaining_total)}</b></div><div class="kv"><small>Stato pagamento</small><b>{esc(payment_value)}</b></div><div class="kv"><small>Metodo</small>{method_control}</div>{invoice_box}</div></div>'''
         with db() as c:
             movements=c.execute(
                 """SELECT pm.*, (SELECT mi.invoice_number FROM movement_invoices mi
@@ -22698,7 +22729,7 @@ class App(BaseHTTPRequestHandler):
           {trashed_banner}{'' if p['data_complete'] else '<div class="flash warning">Questa pratica contiene ancora dati da completare.</div>'}
           <section class="grid practice-layout">
             <div class="grid">
-              <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div><div class="kv"><small>Operatore</small><b>{esc(p['operator_name'] or '-')}</b></div><div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div><div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div></div></div>
+              <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div>{split_paid_kv}<div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div><div class="kv"><small>Operatore</small><b>{esc(p['operator_name'] or '-')}</b></div></div></div>
               <div class="section"><h2>Note</h2><p>{esc(p['notes']) or '<span class="sub">Nessuna nota.</span>'}</p></div>
               {transfer_section}
               {single_discharge_section}
