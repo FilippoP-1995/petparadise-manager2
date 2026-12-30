@@ -2897,6 +2897,16 @@ button.calendar-tap-card:active,a.calendar-tap-card:active{transform:scale(.985)
 .calendar-animal-card-body{display:grid;gap:8px;padding:0 16px;max-height:0;overflow:hidden;transition:max-height .25s ease}
 .calendar-animal-card.expanded .calendar-animal-card-body{max-height:420px;padding:0 16px 16px}
 .client-duplicate-hint{background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.55);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:8px}.client-duplicate-row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}.client-duplicate-row span{display:flex;flex-direction:column;min-width:0;flex:1 1 180px}.client-duplicate-row small{opacity:.8;overflow-wrap:anywhere}
+.practice-back-short{display:none}
+@media(max-width:700px){
+.practice-titlebar{margin-bottom:12px}.practice-titlebar h1{margin-bottom:2px}.practice-titlebar .actions{display:grid!important;grid-template-columns:1fr 1fr;gap:8px;width:100%}
+.practice-titlebar .actions .btn{min-height:42px;padding:8px 10px;width:100%}.practice-back-long{display:none}.practice-back-short{display:inline}
+.section.practice-summary{padding:10px 12px 12px}.section.practice-summary>h2{margin:0 0 6px;font-size:17px}
+.practice-summary .kvs{gap:7px}.practice-summary .kv{padding:8px 12px;line-height:1.3}.practice-summary .kv>small{display:block;margin-bottom:3px}
+.practice-summary .kv-paid{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}.practice-summary .kv-paid>small{margin-bottom:0}
+.practice-summary .inline-statuses{grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);min-width:0}.practice-summary .inline-statuses .inline-state-select{min-width:0;width:100%}.practice-summary .inline-statuses select.inline-state-select{padding-right:26px;font-size:15px}
+.practice-summary .phone-action-btn{width:32px;height:32px;min-height:32px}.practice-summary .phone-action-btn svg{width:16px;height:16px}
+}
 .voucher-quick-add{margin-top:10px;width:100%}.voucher-quick-add-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:center}.voucher-quick-add-row input{flex:1 1 160px;min-width:0}
 .calendar-species-lookup{display:block;position:relative;min-width:0}.calendar-species-lookup input{width:100%}
 .calendar-animal-card-body input,.calendar-animal-card-body select{background:#111a27;border:1px solid #334155;border-radius:10px;padding:9px 11px;color:#e2e8f0;font-size:16px}
@@ -5961,6 +5971,38 @@ document.addEventListener('click',function(e){
   if(section.classList.contains('collapsed')){section.classList.remove('collapsed');return;}
   if(e.target===section)section.classList.add('collapsed');
 });
+// Scheda pratica: tutti i pannelli si possono richiudere e restano come li
+// si e' lasciati l'ultima volta (su questo dispositivo); Trasporto tra sedi
+// e Scarico singole partono sempre chiusi (richiesta esplicita dell'utente,
+// 31/12/2026).
+function ppmSetupPracticeSections(){
+  const main=document.querySelector('main[data-practice-sections="1"]');
+  if(!main)return;
+  const storeKey='ppm-practice-sections';
+  let saved={};
+  try{saved=JSON.parse(localStorage.getItem(storeKey)||'{}')||{};}catch(e){saved={};}
+  const alwaysClosed=['trasporto tra sedi','scarico singole'];
+  const keyOf=h2=>(h2.textContent||'').replace(/[·\d]+.*$/,'').trim().toLowerCase();
+  main.querySelectorAll('.practice-layout .section').forEach(function(section){
+    const h2=section.querySelector(':scope > h2');
+    if(!h2||section.parentElement.closest('.section')||section.closest('[id^="paymentPopover"]'))return;
+    const key=keyOf(h2);
+    if(!key)return;
+    section.classList.add('collapsible');
+    section.dataset.sectionKey=key;
+    if(alwaysClosed.includes(key))section.classList.add('collapsed');
+    else if(saved[key]===true)section.classList.add('collapsed');
+    else if(saved[key]===false)section.classList.remove('collapsed');
+    new MutationObserver(function(){
+      if(alwaysClosed.includes(key))return;
+      let current={};
+      try{current=JSON.parse(localStorage.getItem(storeKey)||'{}')||{};}catch(e){current={};}
+      current[key]=section.classList.contains('collapsed');
+      try{localStorage.setItem(storeKey,JSON.stringify(current));}catch(e){}
+    }).observe(section,{attributes:true,attributeFilter:['class']});
+  });
+}
+document.addEventListener('DOMContentLoaded',ppmSetupPracticeSections);
 // Etichette operative del modulo evento (richiesta esplicita dell'utente,
 // 28/10/2026): sempre chiuse quando si torna sulla pagina, anche se il
 // browser la ripresenta dalla cache con il tasto "indietro".
@@ -22727,9 +22769,9 @@ class App(BaseHTTPRequestHandler):
         # (richiesta esplicita dell'utente, 30/12/2026).
         with db() as split_conn:split_amounts=split_payment_amounts(split_conn,[pid]).get(pid)
         if split_amounts:
-            split_paid_kv=f'<div class="kv"><small>Totale pagato</small><b>{split_paid_text(split_amounts)}</b></div>'
+            split_paid_kv=f'<div class="kv kv-paid"><small>Totale pagato</small><b>{split_paid_text(split_amounts)}</b></div>'
         else:
-            split_paid_kv=f'<div class="kv"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div>'
+            split_paid_kv=f'<div class="kv kv-paid"><small>{"Totale pagato" if payment_value=="Pagato" else "Totale da pagare"} {payment_channel(p)}</small><b>{money_it(paid_total if payment_value=="Pagato" else due_total)}</b></div>'
 
         remaining_total=channel_remaining(p)
         estimate_fields=(("price_cremation","Cremazione"),("price_pickup","Ritiro"),("price_delivery","Riconsegna"),("price_evening","Serale"),("price_night","Notturno"),("price_holiday","Festivo"))
@@ -22800,12 +22842,12 @@ class App(BaseHTTPRequestHandler):
             transfer_section=self.practice_transfer_section(c,p)
             single_discharge_section=self.practice_single_discharge_section(c,p)
         body=f"""{created_animation}
-        <main class="wrap">
-          <div class="titlebar"><div><h1>{esc((p['original_practice_number'] if p['deleted_at'] and p['original_practice_number'] else '') or p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← Torna alla pagina precedente</a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
+        <main class="wrap" data-practice-sections="1">
+          <div class="titlebar practice-titlebar"><div><h1>{esc((p['original_practice_number'] if p['deleted_at'] and p['original_practice_number'] else '') or p['practice_number'])} - {esc(p['animal_name'] or 'Animale da inserire')}</h1><div class="sub">Creata il {esc(p['created_at'].replace('T',' '))}{f' da <b class="practice-created-by">{esc(p["operator_name"])}</b>' if p['operator_name'] else ''}</div></div><div class="actions"><a class="btn ghost" href="{esc(back_url)}">← <span class="practice-back-long">Torna alla pagina precedente</span><span class="practice-back-short">Indietro</span></a><a class="btn ghost" href="/pratiche/{pid}/modifica?return_to={encoded_back}">Modifica dati</a><a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a></div></div>
           {trashed_banner}{'' if p['data_complete'] else '<div class="flash warning">Questa pratica contiene ancora dati da completare.</div>'}
           <section class="grid practice-layout">
             <div class="grid">
-              <div class="section"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div>{split_paid_kv}<div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div><div class="kv"><small>Operatore</small><b>{esc(p['operator_name'] or '-')}</b></div></div></div>
+              <div class="section practice-summary"><h2>Riepilogo</h2><div class="kvs"><div class="kv"><small>Stato</small>{self.status_badges(p)}{tag_badges_html}</div>{split_paid_kv}<div class="kv"><small>Speditore</small>{esc((p['owner_first_name'] or '')+' '+(p['owner_last_name'] or ''))}<br>{self.phone_action_buttons(p['owner_phone'],qwa=self.practice_qwa_vars(user,p))}{('<br>'+self.phone_action_buttons(p['owner_phone_2'],qwa=self.practice_qwa_vars(user,p))) if 'owner_phone_2' in p.keys() and p['owner_phone_2'] else ''}{f'<br>{esc(owner_address_display)}' if owner_address_display else ''}{f'<br>CF: {esc(p["owner_tax_code"])}' if p['owner_tax_code'] else ''}{f'<br>{esc(p["owner_email"])}' if p['owner_email'] else ''}</div><div class="kv"><small>Animale</small>{esc(p['species'])} - {esc(p['breed'])}<br>{esc(p['estimated_weight'])} kg{animal_age}</div>{animal2_block}<div class="kv"><small>Sede</small><b>{esc(p['destination_branch'])}</b></div><div class="kv"><small>Origine</small><b>{esc(p['request_origin'])}</b></div><div class="kv"><small>Veterinario</small>{esc(p['clinic_name'])}<br>{esc(p['veterinarian_name'])}</div><div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div></div></div>
               <div class="section"><h2>Note</h2><p>{esc(p['notes']) or '<span class="sub">Nessuna nota.</span>'}</p></div>
               {transfer_section}
               {single_discharge_section}
@@ -22822,7 +22864,7 @@ class App(BaseHTTPRequestHandler):
         body=body.replace(f'<a class="btn ghost" href="/pratiche/{pid}/firma">Firma su telefono</a>',"")
         body=body.replace(f'<div class="kv"><small>Catalogo urna</small><b>{esc(catalog_value)}</b></div>',"")
         if error:
-            body=body.replace('<main class="wrap">','<main class="wrap"><div class="flash warning">'+esc(error)+'</div>',1)
+            body=body.replace('<main class="wrap" data-practice-sections="1">','<main class="wrap" data-practice-sections="1"><div class="flash warning">'+esc(error)+'</div>',1)
         if p["deleted_at"]:
             # Pratica nel Cestino aperta da un link (es. evento del calendario):
             # prima sembrava una pratica normale (richiesta esplicita
@@ -22831,7 +22873,7 @@ class App(BaseHTTPRequestHandler):
                 who=c.execute("SELECT display_name FROM users WHERE id=?",(p["deleted_by"],)).fetchone() if p["deleted_by"] else None
             by=f' da {esc(who["display_name"])}' if who else ''
             banner=f'''<div class="practice-trashed-alert" role="alert"><div class="pa-ico">🗑️</div><div class="pa-body"><b>QUESTA PRATICA È NEL CESTINO</b><span>Eliminata{by} il {esc(date_it(str(p["deleted_at"])[:10]))} alle {esc(str(p["deleted_at"])[11:16])}. {'Tu la vedi ancora perché è una pratica D (sola lettura).' if supervisor_view else 'Non compare in Dashboard, Archivio e liste finché non viene ripristinata.'}</span></div><form method="post" action="/pratiche/{pid}/ripristina" onsubmit="return confirm('Ripristinare questa pratica?')"><button class="pa-btn" type="submit">Ripristina</button></form></div>'''
-            body=body.replace('<main class="wrap">','<main class="wrap">'+banner,1)
+            body=body.replace('<main class="wrap" data-practice-sections="1">','<main class="wrap" data-practice-sections="1">'+banner,1)
         self.send_html(layout(p["practice_number"],body,user))
 
     def macro_payment_prefill(self,c,pid,practice):

@@ -158,12 +158,16 @@ class SupervisorTests(SupervisorBase):
         self.handler.path = f"/pratiche/{pid}"
         self.handler.practice(self.admin, pid)
         page = self.html[-1]
-        summary = page[page.index("<h2>Riepilogo</h2>"):]
-        self.assertIn("<small>Operatore</small><b>ALESSIO</b>", summary)
-        # in fondo alla prima sezione, dopo Veterinario (richiesta dell'utente, 31/12/2026)
-        first_section = summary[:summary.index("<h2>Note</h2>")]
-        self.assertGreater(first_section.index("<small>Operatore</small>"), first_section.index("<small>Veterinario</small>"))
-        self.assertEqual(first_section.rindex('<div class="kv">'), first_section.index('<div class="kv"><small>Operatore</small>'))
+        # In alto, accanto a data e ora di creazione, non come voce del
+        # riepilogo (richiesta esplicita dell'utente, 31/12/2026).
+        header = page[page.index('class="titlebar practice-titlebar"'):page.index("<h2>Riepilogo</h2>")]
+        self.assertIn('da <b class="practice-created-by">ALESSIO</b>', header)
+        self.assertNotIn("<small>Operatore</small>", page[page.index("<h2>Riepilogo</h2>"):])
+        # riepilogo compatto su telefono e pannelli richiudibili ricordati
+        self.assertIn('class="section practice-summary"', page)
+        self.assertIn('data-practice-sections="1"', page)
+        self.assertIn("function ppmSetupPracticeSections()", app.APP_JS)
+        self.assertIn("const alwaysClosed=['trasporto tra sedi','scarico singole'];", app.APP_JS)
 
 
 if __name__ == "__main__":
