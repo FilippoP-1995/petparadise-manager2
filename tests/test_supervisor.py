@@ -211,3 +211,36 @@ class PracticeVoucherQuickAddTests(SupervisorBase):
         self.assertEqual(app.dog_microchip_missing_field({"species": "Gatto", "animal2_species": "Cane", "animal2_microchip": "",
                                                           "tag_da_richiamare": "Si"}), "")
         self.assertIn("callBack.addEventListener('change',update)", app.APP_JS)
+
+
+class ClientDuplicateWhileTypingTests(SupervisorBase):
+    """Cliente gia' registrato segnalato mentre si compila la nuova pratica
+    (richiesta esplicita dell'utente, 31/12/2026)."""
+
+    def ask(self, **params):
+        from urllib.parse import urlencode
+        self.handler.path = "/api/clienti/duplicati?" + urlencode(params)
+        self.handler.api_client_duplicates(self.operator)
+        body, status = self.json[-1]
+        self.assertEqual(status, 200)
+        return [r["id"] for r in body["results"]], body
+
+    def test_existing_client_found_by_phone_tax_code_email_or_name(self):
+        with app.db() as c:
+            cid = c.execute("""INSERT INTO clients(first_name,last_name,phone,email,tax_code,city,created_at,updated_at)
+                               VALUES('Mario','Rossi','333 123 4567','mario@example.com','RSSMRA80A01E625X','Livorno',?,?)""",
+                            (app.now(), app.now())).lastrowid
+        self.assertEqual(self.ask(phone="3331234567")[0], [cid])
+        self.assertEqual(self.ask(tax_code="rssmra80a01e625x")[0], [cid])
+        self.assertEqual(self.ask(email="MARIO@example.com")[0], [cid])
+        self.assertEqual(self.ask(first_name="mario", last_name="ROSSI")[0], [cid])
+        ids, body = self.ask(phone="333 123 4567")
+        self.assertEqual(body["results"][0]["city"], "Livorno")
+        self.assertEqual(body["results"][0]["display"], "Mario Rossi")
+        # dati incompleti o diversi: nessun avviso
+        self.assertEqual(self.ask(phone="4567")[0], [])
+        self.assertEqual(self.ask(first_name="Mario")[0], [])
+        self.assertEqual(self.ask(tax_code="RSSMRA")[0], [])
+        self.assertEqual(self.ask(phone="3471112222", first_name="Luca", last_name="Bianchi")[0], [])
+        self.assertIn("async function checkDuplicates(field)", app.APP_JS)
+        self.assertIn("Usa questo cliente", app.APP_JS)

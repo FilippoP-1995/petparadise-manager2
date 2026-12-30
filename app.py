@@ -2896,6 +2896,7 @@ button.calendar-tap-card:active,a.calendar-tap-card:active{transform:scale(.985)
 .calendar-animal-card.expanded .calendar-animal-card-chevron{transform:rotate(90deg)}
 .calendar-animal-card-body{display:grid;gap:8px;padding:0 16px;max-height:0;overflow:hidden;transition:max-height .25s ease}
 .calendar-animal-card.expanded .calendar-animal-card-body{max-height:420px;padding:0 16px 16px}
+.client-duplicate-hint{background:rgba(59,130,246,.12);border:1px solid rgba(59,130,246,.55);border-radius:14px;padding:12px;display:flex;flex-direction:column;gap:8px}.client-duplicate-row{display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}.client-duplicate-row span{display:flex;flex-direction:column;min-width:0;flex:1 1 180px}.client-duplicate-row small{opacity:.8;overflow-wrap:anywhere}
 .voucher-quick-add{margin-top:10px;width:100%}.voucher-quick-add-row{display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;align-items:center}.voucher-quick-add-row input{flex:1 1 160px;min-width:0}
 .calendar-species-lookup{display:block;position:relative;min-width:0}.calendar-species-lookup input{width:100%}
 .calendar-animal-card-body input,.calendar-animal-card-body select{background:#111a27;border:1px solid #334155;border-radius:10px;padding:9px 11px;color:#e2e8f0;font-size:16px}
@@ -4747,6 +4748,7 @@ function ppmSetupDogMicrochipRule(){
   document.addEventListener('click',function(e){const b=e.target.closest('button[form="practiceForm"]');if(b)update();},true);
   update();
 }
+function ppmEsc(value){return String(value==null?'':value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));}
 function setupClientLookup(){
   const input=document.getElementById('clientSearch');
   const results=document.getElementById('clientResults');
@@ -4803,7 +4805,43 @@ function setupClientLookup(){
   results.addEventListener('click', function(e){
     const btn=e.target.closest('.lookup-item');
     if(!btn) return;
-    const c=JSON.parse(btn.getAttribute('data-client'));
+    applyClient(JSON.parse(btn.getAttribute('data-client')));
+  });
+  // Cliente gia' registrato: controllo mentre si compila (richiesta esplicita
+  // dell'utente, 31/12/2026), stesse regole del controllo finale.
+  const dupFields=['owner_phone','owner_tax_code','owner_email','owner_vat','owner_first_name','owner_last_name'];
+  const dismissed=new Set();
+  let dupBox=null;
+  function removeDupBox(){ if(dupBox){dupBox.remove();dupBox=null;} }
+  async function checkDuplicates(field){
+    const ownerVet=document.querySelector('select[name="owner_veterinarian_id"]');
+    if((clientId&&clientId.value)||(collaboratorId&&collaboratorId.value)||(ownerVet&&ownerVet.value)){removeDupBox();return;}
+    const get=n=>(document.querySelector(`[name="${n}"]`)?.value||'').trim();
+    const params=new URLSearchParams({first_name:get('owner_first_name'),last_name:get('owner_last_name'),phone:get('owner_phone'),tax_code:get('owner_tax_code'),email:get('owner_email'),vat:get('owner_vat')});
+    try{
+      const res=await fetch('/api/clienti/duplicati?'+params.toString(),{headers:{'Accept':'application/json'}});
+      const data=await res.json();
+      const found=(data.ok?data.results:[]).filter(c=>!dismissed.has(String(c.id)));
+      removeDupBox();
+      if(!found.length||(clientId&&clientId.value)) return;
+      dupBox=document.createElement('div');
+      dupBox.className='field full client-duplicate-hint';
+      dupBox.innerHTML='<b>Cliente già registrato</b>'+found.map(c=>`<div class="client-duplicate-row"><span><b>${ppmEsc(c.display)}</b><small>${ppmEsc(c.subtitle||'')}${c.practice_count?' · '+c.practice_count+(c.practice_count===1?' pratica':' pratiche'):''}</small></span><button type="button" class="btn" data-use-client="${c.id}">Usa questo cliente</button></div>`).join('')+'<button type="button" class="btn ghost" data-dismiss-dup>No, è un altro cliente</button>';
+      dupBox.addEventListener('click',function(ev){
+        const use=ev.target.closest('[data-use-client]');
+        if(use){const c=found.find(x=>String(x.id)===use.dataset.useClient);if(c)applyClient(c);removeDupBox();return;}
+        if(ev.target.closest('[data-dismiss-dup]')){found.forEach(c=>dismissed.add(String(c.id)));removeDupBox();}
+      });
+      const anchor=field.closest('.field')||field;
+      anchor.insertAdjacentElement('afterend',dupBox);
+    }catch(err){}
+  }
+  dupFields.forEach(function(name){
+    const field=document.querySelector(`[name="${name}"]`);
+    if(field) field.addEventListener('change',function(){checkDuplicates(field);});
+  });
+  function applyClient(c){
+    removeDupBox();
     if(c.kind==='collaborator'){
       if(clientId) clientId.value='';
       if(collaboratorId) collaboratorId.value=c.id || '';
@@ -4846,7 +4884,7 @@ function setupClientLookup(){
     }
     input.value='';
     ppmCloseLookupPanel(results);
-  });
+  }
   if(clearBtn){
     clearBtn.addEventListener('click', function(){
       if(clientId) clientId.value='';
@@ -10699,6 +10737,13 @@ def split_paid_text(amounts):
     return f"{money_it(w_cents/100)} W + {money_it(d_cents/100)} D"
 
 
+def client_lookup_result(r):
+    """Cliente in anagrafica come lo usa la ricerca del modulo pratica."""
+    display=" ".join(x for x in [r["first_name"], r["last_name"]] if x).strip() or r["company_name"] or "Cliente senza nome"
+    subtitle=" - ".join(x for x in [r["company_name"], r["phone"], r["email"], r["city"] or r["address"]] if x)
+    return {"kind":"client","id":r["id"],"first_name":r["first_name"] or "","last_name":r["last_name"] or "","company_name":r["company_name"] or "","phone":r["phone"] or "","phone_2":r["phone_2"] or "","email":r["email"] or "","tax_code":r["tax_code"] or "","vat_number":r["vat_number"] or "","street":r["street"] or "","city":r["city"] or "","province":r["province"] or "","zip":r["zip"] or "","address":r["address"] or "","notes":r["notes"] or "","display":display,"subtitle":subtitle,"practice_count":r["practice_count"] or 0,"last_practice":(r["last_practice"] or "")[:10]}
+
+
 def payment_amount_with_channel(practice, amount):
     return f"{money_it(amount)} {payment_channel(practice)}"
 
@@ -11516,6 +11561,7 @@ class App(BaseHTTPRequestHandler):
         if path == "/api/messaggi-whatsapp": return self.wa_quick_templates_api(user)
         if path == "/impostazioni/messaggi-whatsapp": return self.wa_quick_admin_page(user)
         if path == "/api/clienti/search": return self.api_clients_search(user)
+        if path == "/api/clienti/duplicati": return self.api_client_duplicates(user)
         if path == "/api/cap": return self.api_zip_lookup(user)
         if path == "/api/geocode/indirizzo": return self.api_address_suggestions(user)
         if path == "/api/veterinari/search": return self.api_veterinarians_search(user)
@@ -19589,6 +19635,31 @@ class App(BaseHTTPRequestHandler):
         body=f'''<main class="wrap"><div class="titlebar"><div><h1>Anagrafica clienti</h1><div class="sub">{len(rows)} risultati</div></div><a class="btn ghost" href="/pratiche">Archivio</a></div><form class="section" method="get" style="margin-bottom:18px"><div class="fields"><div class="field full"><label>Ricerca cliente</label><input name="q" value="{esc(term)}" placeholder="Nome, telefono, email, codice fiscale, indirizzo"></div></div><button class="btn" style="margin-top:12px">Cerca</button><a class="btn ghost" style="margin-top:12px" href="/archivio/clienti">Pulisci</a></form><div class="tablebox"><table><thead><tr><th>Cliente</th><th>Telefono</th><th>Email</th><th>Codice fiscale</th><th>Indirizzo</th><th>Pratiche</th><th>Ultima pratica</th></tr></thead><tbody>{body_rows}</tbody></table></div></main>'''
         self.send_html(layout("Anagrafica clienti",body,user))
 
+    def api_client_duplicates(self,user):
+        """Controllo del cliente gia' registrato MENTRE si compila la pratica
+        (richiesta esplicita dell'utente, 31/12/2026: prima lo si scopriva
+        solo premendo "Crea pratica"). Stesse regole del controllo finale
+        (find_client_duplicates); il telefono conta da 6 cifre in su, per
+        non segnalare clienti a caso con un numero appena iniziato."""
+        query=parse_qs(urlparse(self.path).query)
+        get=lambda key:(query.get(key,[""])[0] or "").strip()[:120]
+        d={"owner_first_name":get("first_name"),"owner_last_name":get("last_name"),"owner_tax_code":get("tax_code"),
+           "owner_vat":get("vat"),"owner_email":get("email"),"owner_phone":get("phone")}
+        if len(only_digits(d["owner_phone"]))<6:d["owner_phone"]=""
+        if len(d["owner_tax_code"])<11:d["owner_tax_code"]=""
+        if len(d["owner_vat"])<11:d["owner_vat"]=""
+        if "@" not in d["owner_email"]:d["owner_email"]=""
+        with db() as c:
+            ids=[row["id"] for row in self.find_client_duplicates(c,d)][:5]
+            rows=[]
+            if ids:
+                marks=",".join("?" for _ in ids)
+                rows=c.execute(f"""SELECT id, first_name, last_name, company_name, phone, phone_2, email, tax_code, vat_number, street, city, province, zip, address, notes,
+                                          (SELECT COUNT(*) FROM practices p WHERE p.client_id=clients.id) AS practice_count,
+                                          (SELECT MAX(created_at) FROM practices p WHERE p.client_id=clients.id) AS last_practice
+                                   FROM clients WHERE id IN ({marks}) ORDER BY updated_at DESC""",ids).fetchall()
+        return self.send_json({"ok":True,"results":[client_lookup_result(r) for r in rows]})
+
     def api_clients_search(self,user):
         q=(parse_qs(urlparse(self.path).query).get("q",[""])[0] or "").strip()
         if len(q) < 2:
@@ -19619,9 +19690,7 @@ class App(BaseHTTPRequestHandler):
                                     LIMIT 50""", args+[q,digits,f"%{digits}%",f"%{q}%",f"%{q}%"]).fetchall()
             results=[]
             for r in rows:
-                display=" ".join(x for x in [r["first_name"], r["last_name"]] if x).strip() or r["company_name"] or "Cliente senza nome"
-                subtitle=" - ".join(x for x in [r["company_name"], r["phone"], r["email"], r["city"] or r["address"]] if x)
-                results.append({"kind":"client","id":r["id"],"first_name":r["first_name"] or "","last_name":r["last_name"] or "","company_name":r["company_name"] or "","phone":r["phone"] or "","phone_2":r["phone_2"] or "","email":r["email"] or "","tax_code":r["tax_code"] or "","vat_number":r["vat_number"] or "","street":r["street"] or "","city":r["city"] or "","province":r["province"] or "","zip":r["zip"] or "","address":r["address"] or "","notes":r["notes"] or "","display":display,"subtitle":subtitle,"practice_count":r["practice_count"] or 0,"last_practice":(r["last_practice"] or "")[:10]})
+                results.append(client_lookup_result(r))
             collab_searchable="COALESCE(name,'')||' '||COALESCE(city,'')||' '||COALESCE(tax_code,'')||' '||COALESCE(vat_number,'')||' '||COALESCE(phone,'')||' '||COALESCE(email,'')"
             collab_where=[]; collab_args=[]
             for token in tokens:
